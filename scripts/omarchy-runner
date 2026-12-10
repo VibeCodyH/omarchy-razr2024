@@ -10,7 +10,7 @@ Usage:
   omarchy-runner logs <id>                  Print job stdout/stderr
   omarchy-runner watch                      Live cover-OLED dashboard
 """
-import json, os, shutil, socket, subprocess, sys, time
+import json, os, re, shutil, socket, subprocess, sys, time
 from pathlib import Path
 
 STATE_DIR = Path("/var/lib/omarchy-runner")
@@ -120,17 +120,17 @@ def read_sys(path, default="?"):
 
 
 def get_ips():
-    ips = []
     try:
         out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True)
         for line in out.splitlines():
             parts = line.split()
             iface, addr = parts[1], parts[3].split("/")[0]
             if iface != "lo":
-                ips.append(f"{iface}:{addr}")
+                label = "USB-C" if iface.startswith(("usb", "ncm")) else iface
+                return addr, label
     except Exception:
         pass
-    return " ".join(ips) if ips else "offline"
+    return "offline", "no link"
 
 
 def get_mem():
@@ -150,7 +150,7 @@ def get_cpu_pct(prev):
         return 0.0, (idle, total)
     di, dt = idle - prev[0], total - prev[1]
     pct = 100.0 * (1.0 - (di / dt)) if dt > 0 else 0.0
-    return pct, (idle, total)
+    return max(0.0, min(100.0, pct)), (idle, total)
 
 
 def get_batt():
@@ -159,59 +159,184 @@ def get_batt():
         if p.exists():
             cap = p.read_text().strip()
             st = read_sys(f"/sys/class/power_supply/{name}/status", "")
-            return f"{cap}% {st}".strip()
-    return "?"
+            chg = "⚡" if st.lower() == "charging" else ""
+            return f"{chg}{cap}%"
+    return "?%"
+
+
+def get_temp_c():
+    for z in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        t = read_sys(z / "type", "")
+        if t in ("battery", "main_battery", "soc_max", "cpu_max"):
+            raw = read_sys(z / "temp", "")
+            if raw.lstrip("-").isdigit():
+                val = int(raw)
+                return f"{val // 1000 if abs(val) > 200 else val}°"
+    return ""
+
+
+def make_bar(pct, width, color):
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(pct / 100.0 * width))
+    return f"\033[{color}m{'█' * filled}\033[0m\033[2m{'░' * (width - filled)}\033[0m"
+
+
+def last_log_line(log_path):
+    try:
+        p = Path(log_path)
+        if not p.exists():
+            return ""
+        lines = [ln.strip() for ln in p.read_text(errors="replace").splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    except Exception:
+        return ""
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+def vis_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def clip(s, n):
+    if n <= 0:
+        return ""
+    return s if len(s) <= n else (s[: max(1, n - 1)] + "…")
 
 
 def watch_dashboard():
     prev_cpu = None
     spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     tick = 0
-    while True:
-        cpu, prev_cpu = get_cpu_pct(prev_cpu)
-        used_g, tot_g = get_mem()
-        du = shutil.disk_usage("/")
-        free_g = du.free / (1024**3)
-        load1 = Path("/proc/loadavg").read_text().split()[0]
-        up_s = int(float(Path("/proc/uptime").read_text().split()[0]))
-        up_h, up_m = divmod(up_s // 60, 60)
-        batt = get_batt()
-        ips = get_ips()
-        jobs = refresh_running(load_jobs())
-        running = sum(1 for j in jobs if j["status"] == "RUNNING")
+    sys.stdout.write("\033[?25l")
+    sys.stdout.flush()
+    try:
+        while True:
+            cols = shutil.get_terminal_size((42, 36)).columns
+            inner = max(32, min(cols - 2, 46))
+            cpu, prev_cpu = get_cpu_pct(prev_cpu)
+            used_g, tot_g = get_mem()
+            mem_pct = 100.0 * used_g / max(tot_g, 0.1)
+            du = shutil.disk_usage("/")
+            ufs_pct = 100.0 * du.used / max(du.total, 1)
+            free_g = du.free / (1024**3)
+            load1 = Path("/proc/loadavg").read_text().split()[0]
+            up_s = int(float(Path("/proc/uptime").read_text().split()[0]))
+            up_h, up_m = divmod(up_s // 60, 60)
+            batt = get_batt()
+            temp = get_temp_c()
+            ip_addr, link_lbl = get_ips()
+            jobs = refresh_running(load_jobs())
+            running = sum(1 for j in jobs if j["status"] == "RUNNING")
+            done_cnt = sum(1 for j in jobs if j["status"] == "DONE")
+            fail_cnt = sum(1 for j in jobs if j["status"] == "FAIL")
 
-        out = [
-            "\033[H\033[2J",
-            "\033[1;36m  ██████╗ ███╗   ███╗ █████╗ ██████╗  ██████╗██╗  ██╗██╗   ██╗\033[0m",
-            "\033[1;34m ██╔═══██╗████╗ ████║██╔══██╗██╔══██╗██╔════╝██║  ██║╚██╗ ██╔╝\033[0m",
-            "\033[1;35m ╚██████╔╝██║ ╚═╝ ██║██║  ██║██║  ██║╚██████╗██║  ██║   ██║   \033[0m",
-            "\033[1;32m  BARE-METAL ARM64 RUNNER · RAZR 2024 (ZERO ANDROID)\033[0m",
-            "\033[0;37m  ───────────────────────────────────────────────────────────\033[0m",
-            f"  \033[1;33mHost:\033[0m  {socket.gethostname()}   \033[1;33mUp:\033[0m {up_h}h{up_m:02d}m   \033[1;33mBat:\033[0m {batt}",
-            f"  \033[1;33mCPU:\033[0m   {cpu:4.1f}% (8c, load {load1})   \033[1;33mRAM:\033[0m {used_g:.1f}/{tot_g:.1f}G",
-            f"  \033[1;33mUFS:\033[0m   {free_g:.0f} GiB free   \033[1;33mNet:\033[0m {ips}",
-            f"  \033[1;33mSSH:\033[0m   ssh root@172.16.42.1   \033[1;33mJobs:\033[0m {running} active / {len(jobs)} total",
-            "\033[0;37m  ───────────────────────────────────────────────────────────\033[0m",
-        ]
-        # Keep lines <= 17 so the bottom-right dual cameras stay unobstructed!
-        if not jobs:
-            out.append("  \033[2mIdle — ready for offloaded jobs:\033[0m")
-            out.append('  \033[0;36mssh root@172.16.42.1 omarchy-runner submit "..."\033[0m')
-        else:
-            for j in jobs[-4:][::-1]:
-                dur = (j["ended"] or time.time()) - j["started"]
-                if j["status"] == "RUNNING":
-                    badge = f"\033[1;33m{spin[tick % len(spin)]} RUN \033[0m"
-                elif j["status"] == "DONE":
-                    badge = "\033[1;32m✓ DONE\033[0m"
-                else:
-                    badge = f"\033[1;31m✗ E:{j.get('rc','?')}\033[0m"
-                cmd_s = (j["cmd"][:32] + "…") if len(j["cmd"]) > 33 else j["cmd"]
-                out.append(f"  #{j['id']:<2d} {badge} {dur:5.1f}s  {cmd_s}")
-        sys.stdout.write("\n".join(out) + "\n")
+            def box_top(title=""):
+                if not title:
+                    return f"\033[2m╭{'─' * inner}╮\033[0m"
+                t = f" {title} "
+                rem = max(0, inner - len(t) - 1)
+                return f"\033[2m╭─\033[0m\033[1;36m{t}\033[0m\033[2m{'─' * rem}╮\033[0m"
+
+            def box_bot():
+                return f"\033[2m╰{'─' * inner}╯\033[0m"
+
+            def box_row(content):
+                pad = max(0, inner - vis_len(content))
+                return f"\033[2m│\033[0m{content}{' ' * pad}\033[2m│\033[0m"
+
+            # Header card
+            if running > 0:
+                pill_txt = f"{spin[tick % len(spin)]} {running} ACTIVE"
+                pill_ansi = f"\033[1;33m{pill_txt}\033[0m"
+            else:
+                pill_txt = "● READY"
+                pill_ansi = f"\033[1;32m{pill_txt}\033[0m"
+
+            left_h = " OMARCHY RUNNER"
+            right_h = f"{pill_txt}  {batt}{(' ' + temp) if temp else ''} "
+            gap_h = max(1, inner - len(left_h) - len(right_h))
+            h1 = f"\033[1;36m{left_h}\033[0m{' ' * gap_h}{pill_ansi}  \033[1;37m{batt}\033[0m" + (f" \033[2m{temp}\033[0m " if temp else " ")
+            sub_txt = clip(f" razr-2024 · 8c ARM64 · up {up_h}h{up_m:02d}m", inner)
+            h2 = f"\033[2m{sub_txt}\033[0m"
+
+            # System meters (bar width adapts cleanly to screen width)
+            bar_w = max(8, inner - 25)
+            cpu_col = "1;31" if cpu >= 80 else ("1;33" if cpu >= 45 else "1;32")
+            mem_col = "1;31" if mem_pct >= 85 else ("1;33" if mem_pct >= 65 else "1;36")
+            ufs_col = "1;33" if ufs_pct >= 85 else "1;34"
+
+            cpu_tail = f"ld {load1}"
+            mem_tail = f"{used_g:.1f}/{tot_g:.0f}G"
+            ufs_tail = f"{free_g:.0f}G free"
+            cpu_r = f" CPU  {make_bar(cpu, bar_w, cpu_col)} {cpu:3.0f}%  \033[2m{cpu_tail:<9}\033[0m"
+            mem_r = f" RAM  {make_bar(mem_pct, bar_w, mem_col)} {mem_pct:3.0f}%  \033[2m{mem_tail:<9}\033[0m"
+            ufs_r = f" UFS  {make_bar(ufs_pct, bar_w, ufs_col)} {ufs_pct:3.0f}%  \033[2m{ufs_tail:<9}\033[0m"
+
+            # Connection line
+            ssh_left = f" ssh root@{ip_addr}"
+            ssh_right = f"{link_lbl} "
+            ssh_gap = max(1, inner - len(ssh_left) - len(ssh_right))
+            conn_row = f"\033[1;37m{ssh_left}\033[0m{' ' * ssh_gap}\033[1;35m{ssh_right}\033[0m"
+
+            out = [
+                "\033[H\033[2J",
+                box_top(),
+                box_row(h1),
+                box_row(h2),
+                box_bot(),
+                "",
+                box_top("SYSTEM"),
+                box_row(cpu_r),
+                box_row(mem_r),
+                box_row(ufs_r),
+                box_bot(),
+                "",
+                box_top("SSH"),
+                box_row(conn_row),
+                box_bot(),
+                "",
+            ]
+
+            # Jobs card (kept compact so bottom cameras stay 100% clear!)
+            j_title = f"JOBS · {running} run · {done_cnt} ok" + (f" · {fail_cnt} err" if fail_cnt else "")
+            out.append(box_top(clip(j_title, inner - 4)))
+            if not jobs:
+                idle1 = clip(" No jobs yet — offload over SSH:", inner)
+                idle2 = clip(' omarchy-runner submit "<cmd>"', inner)
+                out.append(box_row(f"\033[2m{idle1}\033[0m"))
+                out.append(box_row(f"\033[0;36m{idle2}\033[0m"))
+            else:
+                recent = jobs[-3:][::-1]
+                for idx, j in enumerate(recent):
+                    dur = (j["ended"] or time.time()) - j["started"]
+                    if j["status"] == "RUNNING":
+                        ic, ic_c = spin[tick % len(spin)], "1;33"
+                    elif j["status"] == "DONE":
+                        ic, ic_c = "✓", "1;32"
+                    else:
+                        ic, ic_c = "✗", "1;31"
+                    meta = f" {ic} #{j['id']} {dur:4.1f}s "
+                    cmd_s = clip(j["cmd"], inner - len(meta) - 1)
+                    line_s = f" \033[{ic_c}m{ic}\033[0m \033[1;37m#{j['id']}\033[0m \033[2m{dur:4.1f}s\033[0m {cmd_s}"
+                    out.append(box_row(line_s))
+                    # Show latest output line for the top/newest job
+                    if idx == 0:
+                        preview = last_log_line(j.get("log", ""))
+                        if preview:
+                            pv_prefix = "   └ "
+                            pv_txt = clip(preview, inner - len(pv_prefix) - 1)
+                            out.append(box_row(f"\033[2m{pv_prefix}\033[0;36m{pv_txt}\033[0m"))
+            out.append(box_bot())
+
+            sys.stdout.write("\n".join(out) + "\n")
+            sys.stdout.flush()
+            tick += 1
+            time.sleep(1.0)
+    finally:
+        sys.stdout.write("\033[?25h")
         sys.stdout.flush()
-        tick += 1
-        time.sleep(1.0)
 
 
 def main():

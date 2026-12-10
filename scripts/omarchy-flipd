@@ -74,7 +74,7 @@ def pq_bypass():
 def ensure_cover_runner():
     r = subprocess.run(["pgrep", "-f", "omarchy-runner watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if r.returncode != 0:
-        swaymsg('workspace 2; exec foot -T "Omarchy-Runner" -e /usr/local/bin/omarchy-runner watch')
+        swaymsg('workspace 2; exec foot -f "JetBrainsMono Nerd Font:size=13.5" -T "Omarchy-Runner" -e /usr/local/bin/omarchy-runner watch')
 
 def switch_to_cover():
     t0 = time.monotonic()
