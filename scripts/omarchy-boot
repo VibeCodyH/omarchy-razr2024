@@ -12,6 +12,12 @@ echo "omarchy-razr" > /proc/sys/kernel/hostname 2>/dev/null || true
 mkdir -p /run/user/0 /run/sshd /run/udev/data /var/log/omarchy-runner /var/lib/omarchy-runner
 chmod 700 /run/user/0
 
+# Activate persistent 8 GiB UFS swapfile (prevents OOM on memory spikes while keeping RAM fast)
+if [ -f /swapfile ]; then
+  swapon /swapfile 2>/dev/null || true
+  echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+fi
+
 # Load Goodix touchscreen drivers for both OLEDs from persistent /opt/razr-vendor/modules
 MODDIR=/opt/razr-vendor/modules
 for m in mmi_info.ko mmi_relay.ko sensors_class.ko touchscreen_u_mmi.ko goodix_brl_u_mmi.ko goodix_gt96x_u_mmi.ko; do

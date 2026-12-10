@@ -44,10 +44,8 @@ Inspired by [@tcballard](https://x.com/tcballard)'s *"Omarchy on Apple TV"* — 
 Once booted (~50 s from cold power-on, zero PC needed), plug in USB-C to offload builds, benchmarks, or background jobs over SSH and watch all 8 cores spike live on the 3.6" cover OLED:
 
 ```bash
-# Configure USB-C NCM Ethernet on host
-sudo nmcli dev set <usb-iface> managed no
-sudo ip addr replace 172.16.42.2/24 dev <usb-iface>
-sudo ip link set <usb-iface> up
+# One-time permanent Linux host setup (plug-and-play USB-C NCM + NAT across any port/reboot)
+sudo ./scripts/host-setup-linux.sh
 
 # SSH into the bare-metal Razr
 ssh root@172.16.42.1
@@ -120,6 +118,7 @@ fastboot reboot
 - [scripts/omarchy-flipd](scripts/omarchy-flipd) — Automatic Hall-sensor (`GPIO4` + `GPIO30`) dual-OLED switcher + physical Power button sleep/wake & Power Menu daemon
 - [scripts/omarchy-powermenu](scripts/omarchy-powermenu) — Centered floating touch & keyboard Power Menu (Reboot / Power Off / Cancel)
 - [scripts/omarchy-pq-bypass](scripts/omarchy-pq-bypass) — `DRM_IOCTL_MTK_PQ_PROXY` helper bypassing `TDSHP1` and cover PQ engines on `CRTC 3`
+- [scripts/host-setup-linux.sh](scripts/host-setup-linux.sh) — Permanent Linux host `udev` + `NetworkManager` + NAT plug-and-play USB-C NCM setup
 - [scripts/build-init-boot.sh](scripts/build-init-boot.sh) & [scripts/build-vbmeta.sh](scripts/build-vbmeta.sh) — Reproducible image builders
 - [dts/mt6878-motorola-aito.dts](dts/mt6878-motorola-aito.dts) — Mainline Linux DTS for Razr 2024 (`aito`) with verified `0xfd3df000` framebuffer
 - [assets/](assets/) — Uncut SDR hardware demo video (`demo.mp4`) and extracted hardware screenshots
