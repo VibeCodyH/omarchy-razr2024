@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""
+Instant bare-metal flip-phone display daemon for Motorola Razr 2024 (aito / MT6878).
+Keeps a single Wayland/Sway 1.12 session running permanently across BOTH OLEDs and
+hands off CRTC 0 <-> CRTC 3 cleanly via `swaymsg output ... disable` / `enable power on`
+on Hall-effect lid flips (GPIO4 + GPIO30), enforcing MediaTek CRTC 3 PQ bypass
+(TDSHP1/C3D1/CCORR2-3/GAMMA1/DITHER1) so both screens stay 100% artifact-free.
+"""
+import glob, json, os, re, signal, subprocess, sys, time
+
+PINS_PATH = "/sys/kernel/debug/pinctrl/10005000.pinctrl-pinctrl_mtk_v2/pins"
+BL_INNER = "/sys/class/leds/lcd-backlight/brightness"
+BL_COVER = "/sys/class/leds/lcd-backlight1/brightness"
+LOG_PATH = "/tmp/omarchy-flipd.log"
+
+def log(msg):
+    ts = time.strftime("%H:%M:%S")
+    try:
+        with open(LOG_PATH, "a") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
+def set_bl(path, val, bounce=False):
+    try:
+        if bounce and val > 0:
+            with open(path, "w") as f: f.write("0\n")
+            time.sleep(0.03)
+        with open(path, "w") as f:
+            f.write(f"{val}\n")
+    except Exception as e:
+        log(f"set_bl({path}, {val}) err: {e}")
+
+def read_hall():
+    g4 = g30 = None
+    with open(PINS_PATH, "r") as f:
+        for line in f:
+            if line.startswith("pin 4 "):
+                m = re.search(r"004:\s*(\d{4})", line)
+                if m: g4 = int(m.group(1)[3])
+            elif line.startswith("pin 30 "):
+                m = re.search(r"030:\s*(\d{4})", line)
+                if m: g30 = int(m.group(1)[3])
+                break
+    return g4, g30
+
+def sway_sock():
+    socks = sorted(glob.glob("/run/user/0/sway-ipc.*.sock"))
+    return socks[-1] if socks else None
+
+def swaymsg(*args):
+    sock = sway_sock()
+    if not sock:
+        return None
+    env = os.environ.copy()
+    env["SWAYSOCK"] = sock
+    return subprocess.run(["/usr/bin/swaymsg", *args], env=env, capture_output=True, text=True)
+
+def output_is_active(name):
+    r = swaymsg("-t", "get_outputs")
+    if not r or r.returncode != 0:
+        return False
+    try:
+        for o in json.loads(r.stdout):
+            if o.get("name") == name and o.get("active") and o.get("power"):
+                return True
+    except Exception:
+        pass
+    return False
+
+def pq_bypass():
+    subprocess.run(["/usr/local/bin/omarchy-pq-bypass"], stderr=subprocess.DEVNULL)
+
+def switch_to_cover():
+    t0 = time.monotonic()
+    set_bl(BL_INNER, 0)
+    swaymsg("output DSI-1 disable")
+    time.sleep(0.12)
+    pq_bypass()
+    swaymsg("output DSI-2 enable power on")
+    time.sleep(0.12)
+    # Retry once if wlroots legacy gamma LUT ENOSYS aborted the first commit
+    if not output_is_active("DSI-2"):
+        swaymsg("output DSI-2 enable power on")
+        time.sleep(0.12)
+    time.sleep(0.22)
+    pq_bypass()
+    swaymsg("workspace 2; move workspace to output DSI-2; workspace 2")
+    set_bl(BL_COVER, 12000, bounce=True)
+    log(f"-> CLOSED (live 3.6\" cover Sway) in {time.monotonic()-t0:.2f}s active={output_is_active('DSI-2')}")
+
+def switch_to_inner():
+    t0 = time.monotonic()
+    set_bl(BL_COVER, 0)
+    swaymsg("output DSI-2 disable")
+    time.sleep(0.12)
+    swaymsg("output DSI-1 enable power on")
+    time.sleep(0.12)
+    if not output_is_active("DSI-1"):
+        swaymsg("output DSI-1 enable power on")
+        time.sleep(0.12)
+    time.sleep(0.25)
+    swaymsg("workspace 1; move workspace to output DSI-1; workspace 1")
+    set_bl(BL_INNER, 12000, bounce=True)
+    log(f"-> OPEN (live 6.9\" 120Hz inner Sway) in {time.monotonic()-t0:.2f}s active={output_is_active('DSI-1')}")
+
+def main():
+    log("=== omarchy-flipd INSTANT dual-Sway mode started (enable power on + retry) ===")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    state = "closed" if "--assume-closed" in sys.argv else None
+    pending = None
+    pending_count = 0
+
+    while True:
+        try:
+            g4, g30 = read_hall()
+        except Exception:
+            time.sleep(0.2)
+            continue
+
+        if g4 == 0 and g30 == 0:
+            cur = "closed"
+        elif g4 == 1 and g30 == 1:
+            cur = "open"
+        else:
+            cur = state
+
+        if cur is not None and cur != state:
+            if cur == pending:
+                pending_count += 1
+            else:
+                pending = cur
+                pending_count = 1
+            if state is None or pending_count >= 2:
+                state = cur
+                pending = None
+                pending_count = 0
+                if state == "closed":
+                    switch_to_cover()
+                else:
+                    switch_to_inner()
+        else:
+            pending = None
+            pending_count = 0
+
+        time.sleep(0.06)
+
+if __name__ == "__main__":
+    main()

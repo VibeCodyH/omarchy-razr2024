@@ -1,0 +1,13 @@
+build/
+out/
+toolchain/
+linux-mt6878/
+u-boot-mt6878/
+*.img
+*.bin
+*.elf
+*.o
+*.gz
+*.apk
+*.dtb
+Image*

@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Device Tree for Motorola Razr 2024 / Razr 50 (motorola-aito, MT6878)
+ * Bare-metal Mainline Linux 7.2 + Omarchy bring-up
+ */
+
+/dts-v1/;
+#include "mt6878.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	model = "Motorola Razr 2024 (aito)";
+	chassis-type = "handset";
+	compatible = "motorola,aito", "mediatek,mt6878";
+
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		bootargs = "clk_ignore_unused ignore_loglevel console=tty0 fbcon=font:TER16x32";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		simplefb@fd3df000 {
+			compatible = "simple-framebuffer";
+			/* Verified from live Razr 2024 (aito) /proc/device-tree/chosen mblock-15-framebuffer */
+			reg = <0x0 0xfd3df000 0x0 0x02c20000>;
+			width = <1080>;
+			height = <2640>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+			panel = <&fb_panel>;
+
+			fb_panel: fb-panel {
+				width-mm = <68>;
+				height-mm = <152>;
+			};
+		};
+	};
+
+	memory {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x2 0x0>;
+	};
+};
+
+&ssusb {
+	status = "okay";
+	dr_mode = "peripheral";
+};
+
+&u2port {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&ufshci {
+	status = "okay";
+};
+
+&ufsphy {
+	status = "okay";
+};
+
+&usbphy {
+	status = "okay";
+};

@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Put MediaTek CRTC 3 (cover OLED) PQ engines (especially TDSHP1) into hardware bypass/relay."""
+import ctypes, fcntl, os, struct, sys
+
+DRM_IOCTL_MTK_PQ_PROXY = 0xc0206477
+CRTC3_ID = 209
+
+fd = os.open("/dev/dri/card0", os.O_RDWR)
+# 1. Persistent bypass flags for color, ccorr, gamma, dither, aal, c3d, tdshp
+props = (ctypes.c_uint32 * 32)(1, 1, 1, 1, 1, 1, 1, 0)
+ctl1 = bytearray(struct.pack("<IIIIQQ", CRTC3_ID, (0xa << 16) | 0x0384, 128, 0, ctypes.addressof(props), 0))
+try:
+    fcntl.ioctl(fd, DRM_IOCTL_MTK_PQ_PROXY, ctl1, True)
+except OSError as e:
+    print(f"pq-bypass 0x0384: {e}", file=sys.stderr)
+
+# 2. Relay all PQ engines on CRTC 3 immediately via CMDQ
+relay = ctypes.c_uint8(1)
+ctl2 = bytearray(struct.pack("<IIIIQQ", CRTC3_ID, (0xa << 16) | 0x0385, 1, 0, ctypes.addressof(relay), 0))
+try:
+    fcntl.ioctl(fd, DRM_IOCTL_MTK_PQ_PROXY, ctl2, True)
+except OSError as e:
+    print(f"pq-bypass 0x0385: {e}", file=sys.stderr)
+
+os.close(fd)

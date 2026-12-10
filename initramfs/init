@@ -1,0 +1,166 @@
+#!/omarchy/bin/busybox sh
+# Bare-metal PID 1 init for Motorola Razr 2024 (aito / MT6878)
+# Runs on top of the stock Android 14 GKI 6.1 kernel + vendor_boot modules with ZERO Android userspace.
+export PATH=/omarchy/bin:/sbin:/system/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
+mkdir -p /dev/pts /dev/dri /dev/shm /run /tmp /sys/kernel/config /sys/fs/pstore
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t configfs none /sys/kernel/config 2>/dev/null || true
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+
+[ -c /dev/null ]    || mknod -m 666 /dev/null c 1 3
+[ -c /dev/zero ]    || mknod -m 666 /dev/zero c 1 5
+[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1
+[ -c /dev/kmsg ]    || mknod -m 644 /dev/kmsg c 1 11
+[ -c /dev/tty ]     || mknod -m 666 /dev/tty c 5 0
+[ -c /dev/ptmx ]    || mknod -m 666 /dev/ptmx c 5 2
+[ -c /dev/random ]  || mknod -m 666 /dev/random c 1 8
+[ -c /dev/urandom ] || mknod -m 666 /dev/urandom c 1 9
+ln -sf /proc/self/fd /dev/fd
+
+log() {
+  echo "[omarchy-init] $*" > /dev/kmsg 2>/dev/null || true
+  echo "[omarchy-init] $*" >> /tmp/init.log
+}
+
+log "=== BARE-METAL OMARCHY INIT STARTED (PID $$) ==="
+log "Kernel: $(uname -a)"
+
+# First-stage vendor kernel modules from vendor_boot ramdisk
+if [ -f /lib/modules/modules.load ]; then
+  log "Loading first-stage vendor kernel modules..."
+  while read -r mod; do
+    [ -z "$mod" ] && continue
+    case "$mod" in \#*) continue ;; esac
+    [ -f "/lib/modules/$mod" ] && insmod "/lib/modules/$mod" 2>>/tmp/mod.err || true
+  done < /lib/modules/modules.load
+  log "First-stage modules loaded ($(lsmod | wc -l) total)."
+fi
+
+mknod_char() {
+  devpath="$1"
+  sysdev="$2"
+  if [ ! -e "$devpath" ] && [ -f "$sysdev/dev" ]; then
+    IFS=: read -r maj min < "$sysdev/dev"
+    mkdir -p "$(dirname "$devpath")"
+    mknod -m 666 "$devpath" c "$maj" "$min" 2>/dev/null || true
+  fi
+}
+
+# Keep MediaTek hardware watchdog fed so the SoC stays up indefinitely
+for sw in /sys/class/watchdog/watchdog*; do
+  [ -f "$sw/dev" ] || continue
+  dn="/dev/$(basename "$sw")"
+  mknod_char "$dn" "$sw"
+  (exec 3>"$dn"; while true; do printf '.' >&3 2>/dev/null || true; sleep 10; done) &
+  log "Watchdog keeper started on $dn"
+  break
+done
+
+sleep 1
+
+# Force USB-C peripheral/device role on MediaTek MTU3 controller
+for r in /sys/class/usb_role/*/role; do
+  [ -w "$r" ] && { echo device > "$r" 2>/dev/null || true; log "Set $r -> device"; }
+done
+for m in /sys/devices/platform/*extcon*/mode /sys/devices/platform/soc/*usb*/mode; do
+  [ -w "$m" ] && { echo 1 > "$m" 2>/dev/null || true; log "Set $m -> 1"; }
+done
+
+# Configure USB-C Composite Gadget (CDC-NCM Ethernet 172.16.42.1/24 + CDC-ACM Serial)
+setup_usb() {
+  G=/sys/kernel/config/usb_gadget/g1
+  mkdir -p "$G" || { log "Failed mkdir $G"; return 1; }
+  echo 0x1d6b > "$G/idVendor"
+  echo 0x0104 > "$G/idProduct"
+  echo 0x0100 > "$G/bcdDevice"
+  echo 0x0200 > "$G/bcdUSB"
+
+  mkdir -p "$G/strings/0x409"
+  echo "RAZR2024-OMARCHY" > "$G/strings/0x409/serialnumber"
+  echo "Omarchy" > "$G/strings/0x409/manufacturer"
+  echo "Motorola Razr 2024 Bare-Metal Linux" > "$G/strings/0x409/product"
+
+  mkdir -p "$G/configs/b.1/strings/0x409"
+  echo "NCM + ACM" > "$G/configs/b.1/strings/0x409/configuration"
+  echo 500 > "$G/configs/b.1/MaxPower"
+
+  mkdir -p "$G/functions/ncm.usb0"
+  ln -sf "$G/functions/ncm.usb0" "$G/configs/b.1/"
+
+  mkdir -p "$G/functions/acm.gs0"
+  ln -sf "$G/functions/acm.gs0" "$G/configs/b.1/"
+
+  UDC=""
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$UDC" ] && break
+    sleep 0.5
+  done
+
+  if [ -n "$UDC" ]; then
+    log "Binding USB gadget to UDC: $UDC"
+    echo "$UDC" > "$G/UDC" 2>>/tmp/usb.err || log "UDC bind error: $(cat /tmp/usb.err)"
+    sleep 1
+    for r in /sys/class/usb_role/*/role; do
+      [ -w "$r" ] && echo device > "$r" 2>/dev/null || true
+    done
+    ip link set lo up 2>/dev/null || ifconfig lo up
+    for iface in usb0 ncm0 eth0; do
+      if [ -d "/sys/class/net/$iface" ]; then
+        ip link set "$iface" up 2>/dev/null || ifconfig "$iface" up
+        ip addr add 172.16.42.1/24 dev "$iface" 2>/dev/null || ifconfig "$iface" 172.16.42.1 netmask 255.255.255.0 up
+        ip route replace default via 172.16.42.2 dev "$iface" 2>/dev/null || route add default gw 172.16.42.2 2>/dev/null || true
+        log "Configured $iface -> 172.16.42.1/24 (gw 172.16.42.2)"
+      fi
+    done
+    (while true; do /omarchy/bin/nc -l -p 4444 -e /omarchy/bin/sh; done) </dev/null >/dev/null 2>&1 &
+    log "TCP root shell listening on 172.16.42.1:4444"
+    mknod_char /dev/ttyGS0 /sys/class/tty/ttyGS0
+    (while true; do [ -c /dev/ttyGS0 ] && /omarchy/bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1; sleep 1; done) &
+  else
+    log "ERROR: No UDC found!"
+  fi
+}
+
+setup_usb
+
+# Wait for early SoC/mmdvfs/pinctrl deferred probes to settle before loading mediatek-drm,
+# otherwise DSI0 (inner 120Hz OLED) hits TE_RDY=0 / cmdq timeout.
+(
+  sleep 40
+  if [ -f /lib/modules/modules.dep ]; then
+    for pass in 1 2 3 4; do
+      before=$(lsmod | wc -l)
+      while IFS=: read -r mod deps; do
+        for d in $deps; do
+          m="/lib/modules/$(basename "$d")"
+          [ -f "$m" ] && insmod "$m" 2>/dev/null || true
+        done
+        m="/lib/modules/$(basename "$mod")"
+        [ -f "$m" ] && insmod "$m" 2>/dev/null || true
+      done < /lib/modules/modules.dep
+      after=$(lsmod | wc -l)
+      log "modules.dep pass $pass: $before -> $after"
+      [ "$before" = "$after" ] && break
+    done
+  fi
+  mkdir -p /dev/dri /dev/input
+  mknod_char /dev/dri/card0 /sys/class/drm/card0
+  for ev in /sys/class/input/event*; do
+    [ -f "$ev/dev" ] || continue
+    mknod_char "/dev/input/$(basename "$ev")" "$ev"
+  done
+  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+  echo "helper:MTK_DRM_OPT_ESD_CHECK_RECOVERY,0" > /sys/kernel/debug/mtkfb 2>/dev/null || true
+  echo "helper:MTK_DRM_OPT_ESD_CHECK_SWITCH,0" > /sys/kernel/debug/mtkfb 2>/dev/null || true
+  log "Bare-metal hardware bring-up complete ($(lsmod | wc -l) modules)."
+) &
+
+while true; do
+  sleep 60
+done
