@@ -948,59 +948,46 @@ class OmarchyCoverApp(Gtk.Window):
         hh = time.strftime("%I", lt)
         mm = time.strftime("%M", lt)
         ampm = time.strftime("%p", lt)
-        sec_f = lt.tm_sec + (time.time() % 1.0)
-        date_s = time.strftime("%A, %B %d", lt)
+        day_name = time.strftime("%A", lt)
+        month_day = time.strftime("%B %d", lt)
+        year_s = time.strftime("%Y", lt)
         running = sum(1 for j in self.jobs if j.get("status") == "RUNNING")
-
-        # ── Top Header Strip ──
-        hy = 20.0
-        rrect(cr, ox + pad, hy, 128, 38, 10)
-        cr.set_source_rgba(*c["mag"])
-        cr.fill()
         pill_txt = (0.04, 0.05, 0.08, 1.0) if not c["is_light"] else (1.0, 1.0, 1.0, 1.0)
-        draw_text(cr, "CLOCK", ox + pad + 64, hy + 26, 20, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
-        draw_text(cr, date_s, ox + pad + 148, hy + 26, 22, c["bfg"], cairo.FONT_WEIGHT_BOLD)
-        draw_text(cr, f"{self.batt}  {self.temp_c}", ox + W - pad, hy + 26, 19, c["fg"], cairo.FONT_WEIGHT_BOLD, align="right")
 
-        # ── Hero Clock Glass Card ──
-        cy, ch = hy + 56, 210.0
+        # ── Hero Minimal Clock Glass Card (no redundant header bar!) ──
+        cy, ch = 22.0, 246.0
         self.draw_card(cr, ox + pad, cy, cw, ch, c, r=22)
 
-        # Giant razor-sharp vector clock typography
-        cx_time = ox + pad + 42
-        by_time = cy + 146
-        w_hh = draw_text(cr, hh, cx_time, by_time, 124, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
-        # Smooth pulsing colon
+        # Left: Giant razor-sharp HH:MM + compact AM/PM & :SS tucked right underneath
+        cx_time = ox + pad + 40
+        by_time = cy + 148
+        w_hh = draw_text(cr, hh, cx_time, by_time, 134, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
         col_a = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * math.pi))
-        w_col = draw_text(cr, ":", cx_time + w_hh + 10, by_time - 10, 118, (c["acc"][0], c["acc"][1], c["acc"][2], col_a), cairo.FONT_WEIGHT_BOLD, "Sans")
-        w_mm = draw_text(cr, mm, cx_time + w_hh + w_col + 22, by_time, 124, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
+        w_col = draw_text(cr, ":", cx_time + w_hh + 10, by_time - 10, 126, (c["acc"][0], c["acc"][1], c["acc"][2], col_a), cairo.FONT_WEIGHT_BOLD, "Sans")
+        draw_text(cr, mm, cx_time + w_hh + w_col + 22, by_time, 134, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
 
-        # Right side of clock card: AM/PM badge, smooth seconds bar, runner pill
-        rx = ox + pad + 510
-        rrect(cr, rx, cy + 44, 72, 36, 9)
+        # Under HH:MM: AM/PM badge + :SS + subtle runner status dot
+        sub_y = cy + 184
+        rrect(cr, cx_time + 4, sub_y, 68, 34, 9)
         cr.set_source_rgba(*c["acc"])
         cr.fill()
-        draw_text(cr, ampm, rx + 36, cy + 69, 20, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
-        draw_text(cr, f":{lt.tm_sec:02d}", rx + 88, cy + 70, 26, c["muted"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, ampm, cx_time + 38, sub_y + 24, 19, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
+        draw_text(cr, f":{lt.tm_sec:02d}", cx_time + 84, sub_y + 25, 24, c["muted"], cairo.FONT_WEIGHT_BOLD)
 
-        # Smooth 30fps seconds progress sweep
-        sb_w = (ox + W - pad - 34) - rx
-        rrect(cr, rx, cy + 100, sb_w, 10, 5)
-        cr.set_source_rgba(c["fg"][0], c["fg"][1], c["fg"][2], 0.14)
-        cr.fill()
-        rrect(cr, rx, cy + 100, max(10.0, sb_w * (sec_f / 60.0)), 10, 5)
-        cr.set_source_rgba(*c["acc"])
-        cr.fill()
-
-        # Runner heartbeat pill inside clock card
         rc = c["yellow"] if running > 0 else c["green"]
         cr.set_source_rgba(*rc)
-        cr.arc(rx + 8, cy + 144, 6.5, 0, math.tau)
+        cr.arc(cx_time + 162, sub_y + 17, 5.5, 0, math.tau)
         cr.fill()
-        draw_text(cr, f"{running} job running" if running else "Runner online · ready", rx + 24, cy + 150, 18, c["fg"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"{running} running" if running else "ready", cx_time + 176, sub_y + 23, 17, c["muted"], cairo.FONT_WEIGHT_BOLD)
+
+        # Right: Clean stacked Date (Day / Month Day / Year)
+        rx_right = ox + W - pad - 40
+        draw_text(cr, day_name, rx_right, cy + 96, 36, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans", align="right")
+        draw_text(cr, month_day, rx_right, cy + 144, 28, c["acc"], cairo.FONT_WEIGHT_BOLD, "Sans", align="right")
+        draw_text(cr, year_s, rx_right, cy + 186, 22, c["muted"], cairo.FONT_WEIGHT_BOLD, "Sans", align="right")
 
         # ── Hero Native Vector Weather Glass Card ──
-        wy, wh = cy + ch + 22, 392.0
+        wy, wh = cy + ch + 22, 408.0
         self.draw_card(cr, ox + pad, wy, cw, wh, c, r=22)
 
         loc_lbl = os.environ.get("OMARCHY_LOC", "").strip() or "LOCAL WEATHER"
