@@ -420,6 +420,7 @@ class OmarchyCoverApp(Gtk.Window):
         # State
         self.target_page = 0
         self.page_pos = 0.0  # smooth animated slide position 0.0..1.0
+        self.last_flip_t = 0.0
         self.t0 = time.monotonic()
         self.palette = load_palette()
         self.pal_mtime = 0.0
@@ -470,6 +471,10 @@ class OmarchyCoverApp(Gtk.Window):
         return False
 
     def flip_page(self, step=1):
+        now = time.monotonic()
+        if now - self.last_flip_t < 0.35:
+            return False
+        self.last_flip_t = now
         self.target_page = (self.target_page + step) % 2
         self.queue_resize()
         self.da.queue_draw()
