@@ -205,15 +205,26 @@ def clip(s, n):
     return s if len(s) <= n else (s[: max(1, n - 1)] + "…")
 
 
+OMARCHY_MINI = [
+    " ▄   ▄█▄   ▄  ▄▄   ▄▄ ▄ ▄ ▄ ▄",
+    "█ █ █ █ █ █ █ █ █ █   █ █ █ █",
+    "█ █ █ █ █ █▀█ ██▄ █   █▀█ ▀▀█",
+    "█ █ █ █ █ █ █ █ █ █   █ █ ▄ █",
+    " ▀  ▀ ▀ ▀ ▀ ▀ █ █  ▀▀ ▀ ▀  ▀ ",
+]
+
+
 def watch_dashboard():
     prev_cpu = None
     spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     tick = 0
-    sys.stdout.write("\033[?25l")
+    # Hide cursor + enforce true #000000 OLED pitch-black background
+    sys.stdout.write("\033[?25l\033]11;#000000\007")
     sys.stdout.flush()
     try:
         while True:
-            cols = shutil.get_terminal_size((70, 28)).columns
+            tsize = shutil.get_terminal_size((70, 28))
+            cols, rows = tsize.columns, tsize.lines
             inner = max(32, cols - 2)
             cpu, prev_cpu = get_cpu_pct(prev_cpu)
             used_g, tot_g = get_mem()
@@ -330,7 +341,16 @@ def watch_dashboard():
                             out.append(box_row(f"\033[2m{pv_prefix}\033[0;36m{pv_txt}\033[0m"))
             out.append(box_bot())
 
-            sys.stdout.write("\n".join(out) + "\n")
+            # Place crisp pixel-block OMARCHY logo in the empty bottom-left pocket next to the cameras
+            logo_block = [f" \033[1;32m{ln}\033[0m" for ln in OMARCHY_MINI]
+            logo_block.append(" \033[2mBARE-METAL · ZERO ANDROID\033[0m")
+            used_lines = len(out) - 1  # excluding clear escape
+            gap_lines = rows - used_lines - len(logo_block) - 1
+            if gap_lines >= 1:
+                out.extend([""] * gap_lines)
+                out.extend(logo_block)
+
+            sys.stdout.write("\033]11;#000000\007" + "\n".join(out))
             sys.stdout.flush()
             tick += 1
             time.sleep(1.0)

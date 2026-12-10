@@ -57,12 +57,13 @@ def apply_theme(name, reload_live=True):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(name + "\n")
 
-    Path("/root/.config/sway/theme.conf").write_text(f"""# Omarchy theme: {name}
-output * bg {darker_bg} solid_color
-client.focused          {accent} {bg} {bright_fg} {accent} {accent}
-client.focused_inactive {muted} {dark_bg} {fg} {muted} {muted}
-client.unfocused        {muted} {darker_bg} {dark_fg} {muted} {muted}
-client.urgent           {red} {bg} {bright_fg} {red} {red}
+    oled_bg = "#000000"
+    Path("/root/.config/sway/theme.conf").write_text(f"""# Omarchy theme: {name} (pure OLED black)
+output * bg {oled_bg} solid_color
+client.focused          {accent} {oled_bg} {bright_fg} {accent} {accent}
+client.focused_inactive {muted} {oled_bg} {fg} {muted} {muted}
+client.unfocused        {muted} {oled_bg} {dark_fg} {muted} {muted}
+client.urgent           {red} {oled_bg} {bright_fg} {red} {red}
 """)
 
     Path("/root/.config/foot/foot.ini").write_text(f"""[main]
@@ -75,12 +76,12 @@ style=block
 
 [colors-dark]
 alpha=1.0
-cursor={sh(bg)} {sh(bright_fg)}
-background={sh(bg)}
+cursor=000000 {sh(bright_fg)}
+background=000000
 foreground={sh(fg)}
 selection-foreground={sh(bright_fg)}
 selection-background={sh(sel)}
-regular0={sh(darker_bg)}
+regular0=000000
 regular1={sh(red)}
 regular2={sh(green)}
 regular3={sh(yellow)}
@@ -107,13 +108,13 @@ bright7={sh(bright_fg)}
   min-height: 0;
 }}
 window#waybar {{
-  background-color: {darker_bg};
+  background-color: #000000;
   color: {fg};
   border-bottom: 2px solid {accent};
 }}
 #custom-omarchy {{
   background-color: {accent};
-  color: {darker_bg};
+  color: #000000;
   padding: 0 18px;
   font-weight: 800;
 }}
