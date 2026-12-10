@@ -178,7 +178,7 @@ def get_temp_c():
 def make_bar(pct, width, color):
     pct = max(0.0, min(100.0, pct))
     filled = int(round(pct / 100.0 * width))
-    return f"\033[{color}m{'█' * filled}\033[0m\033[2m{'░' * (width - filled)}\033[0m"
+    return f"\033[{color}m{'━' * filled}\033[0m\033[2m{'─' * (width - filled)}\033[0m"
 
 
 def last_log_line(log_path):
@@ -213,8 +213,8 @@ def watch_dashboard():
     sys.stdout.flush()
     try:
         while True:
-            cols = shutil.get_terminal_size((42, 36)).columns
-            inner = max(32, min(cols - 2, 46))
+            cols = shutil.get_terminal_size((70, 28)).columns
+            inner = max(32, cols - 2)
             cpu, prev_cpu = get_cpu_pct(prev_cpu)
             used_g, tot_g = get_mem()
             mem_pct = 100.0 * used_g / max(tot_g, 0.1)
