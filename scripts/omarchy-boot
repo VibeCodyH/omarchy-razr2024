@@ -46,6 +46,10 @@ for ev in /sys/class/input/event*; do
   esac
 done
 
+# Configure default USB-C host gateway & DNS for optional host NAT sharing
+ip route replace default via 172.16.42.2 2>/dev/null || true
+printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf 2>/dev/null || true
+
 # Start OpenSSH server (key auth on port 22, IPv4)
 nohup /usr/bin/sshd -D -o AddressFamily=inet >/var/log/sshd.log 2>&1 </dev/null &
 log "sshd listening on port 22"
