@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-omarchy-runner — Bare-metal ARM64 job runner & live 3.6" OLED status dashboard
+omarchy-runner — Bare-metal ARM64 job runner & 2-page 3.6" cover OLED instrument
 for Motorola Razr 2024 (aito / MT6878, 8 cores, 8 GB RAM, 214 GB UFS).
 
 Usage:
-  omarchy-runner submit "<shell command>"   Submit an async background job
-  omarchy-runner run    "<shell command>"   Run a tracked job synchronously
-  omarchy-runner list                       List recent jobs
-  omarchy-runner logs <id>                  Print job stdout/stderr
-  omarchy-runner watch                      Live cover-OLED dashboard
+  omarchy-runner submit [--name LABEL] "<cmd>"   Submit an async background job
+  omarchy-runner run    [--name LABEL] "<cmd>"   Run a tracked job synchronously
+  omarchy-runner list                            List recent jobs
+  omarchy-runner logs <id>                       Print job stdout/stderr
+  omarchy-runner watch                           Live swipeable 2-page OLED dashboard
 """
+from collections import deque
 import json, os, re, select, shutil, socket, struct, subprocess, sys, termios, threading, time, tty, urllib.request
 from pathlib import Path
 
@@ -19,6 +20,56 @@ JOBS_FILE = STATE_DIR / "jobs.json"
 WEATHER_FILE = STATE_DIR / "weather.json"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+OMARCHY_MINI = [
+    " ▄   ▄█▄   ▄  ▄▄   ▄▄ ▄ ▄ ▄ ▄",
+    "█ █ █ █ █ █ █ █ █ █   █ █ █ █",
+    "█ █ █ █ █ █▀█ ██▄ █   █▀█ ▀▀█",
+    "█ █ █ █ █ █ █ █ █ █   █ █ ▄ █",
+    " ▀  ▀ ▀ ▀ ▀ ▀ █ █  ▀▀ ▀ ▀  ▀ ",
+]
+
+# Sleek 5-row beveled half-block digits harmonizing with OMARCHY_MINI
+BEVEL_DIGITS = {
+    "0": ["▄███▄", "█   █", "█   █", "█   █", "▀███▀"],
+    "1": [" ▄█  ", "  █  ", "  █  ", "  █  ", "▄███▄"],
+    "2": ["▄███▄", "▀   █", " ▄▄█▀", "█    ", "█████"],
+    "3": ["▄███▄", "    █", " ▀▀█▄", "    █", "▀███▀"],
+    "4": ["█   █", "█   █", "▀████", "    █", "    ▀"],
+    "5": ["█████", "█    ", "████▄", "    █", "▀███▀"],
+    "6": ["▄███▄", "█    ", "████▄", "█   █", "▀███▀"],
+    "7": ["█████", "   ▄▀", "  ▄▀ ", "  █  ", "  ▀  "],
+    "8": ["▄███▄", "█   █", "▄███▄", "█   █", "▀███▀"],
+    "9": ["▄███▄", "█   █", "▀████", "    █", "▀███▀"],
+    ":": ["  ", "██", "  ", "██", "  "],
+    ".": ["  ", "  ", "  ", "  ", "  "],
+    "-": ["     ", "     ", "▀▀▀▀▀", "     ", "     "],
+    "°": ["▄█▄", "▀█▀", "   ", "   ", "   "],
+    " ": ["  ", "  ", "  ", "  ", "  "],
+}
+
+EQ_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def vis_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def clip(s, n):
+    if n <= 0:
+        return ""
+    return s if len(s) <= n else (s[: max(1, n - 1)] + "…")
+
+
+def render_digits(text):
+    rows = [""] * 5
+    for ch in text:
+        g = BEVEL_DIGITS.get(ch, BEVEL_DIGITS[" "])
+        for i in range(5):
+            rows[i] += g[i] + " "
+    return [r[:-1] if r else r for r in rows]
 
 
 def load_jobs():
@@ -64,7 +115,25 @@ def next_id(jobs):
     return max((j["id"] for j in jobs), default=0) + 1
 
 
-def submit_job(cmd, sync=False):
+def friendly_job_name(j):
+    if j.get("name"):
+        return j["name"]
+    cmd = (j.get("cmd") or "").strip()
+    if "isqrt" in cmd or "bench" in cmd.lower():
+        return "arm64-bench"
+    if "pytest" in cmd:
+        return "pytest-suite"
+    if "cargo build" in cmd or "cargo test" in cmd:
+        return cmd.split()[:2][0] + "-" + cmd.split()[:2][1]
+    if "make" in cmd.split()[:1]:
+        return "make-build"
+    if cmd.startswith("python3 -c"):
+        return "python-task"
+    tok = cmd.split()[0] if cmd else "job"
+    return Path(tok).name
+
+
+def submit_job(cmd, sync=False, name=None):
     jobs = refresh_running(load_jobs())
     jid = next_id(jobs)
     log_path = LOG_DIR / f"job-{jid}.log"
@@ -73,7 +142,7 @@ def submit_job(cmd, sync=False):
 
     if sync:
         rec = {
-            "id": jid, "cmd": cmd, "status": "RUNNING",
+            "id": jid, "name": name, "cmd": cmd, "status": "RUNNING",
             "started": now, "ended": None, "rc": None,
             "pid": os.getpid(), "log": str(log_path),
         }
@@ -104,7 +173,7 @@ def submit_job(cmd, sync=False):
         start_new_session=True,
     )
     rec = {
-        "id": jid, "cmd": cmd, "status": "RUNNING",
+        "id": jid, "name": name, "cmd": cmd, "status": "RUNNING",
         "started": now, "ended": None, "rc": None,
         "pid": p.pid, "log": str(log_path),
     }
@@ -128,10 +197,38 @@ def get_ips():
             iface, addr = parts[1], parts[3].split("/")[0]
             if iface != "lo":
                 label = "USB-C" if iface.startswith(("usb", "ncm")) else iface
-                return addr, label
+                return addr, label, iface
     except Exception:
         pass
-    return "offline", "no link"
+    return "offline", "no link", None
+
+
+def get_net_rates(iface, prev_net):
+    now = time.monotonic()
+    rx = tx = 0
+    try:
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            name, rest = line.split(":", 1)
+            if name.strip() == (iface or "usb0"):
+                cols = rest.split()
+                rx, tx = int(cols[0]), int(cols[8])
+                break
+    except Exception:
+        return 0.0, 0.0, prev_net
+    if prev_net is None:
+        return 0.0, 0.0, (rx, tx, now)
+    dt = max(0.1, now - prev_net[2])
+    rx_s = max(0.0, (rx - prev_net[0]) / dt)
+    tx_s = max(0.0, (tx - prev_net[1]) / dt)
+    return rx_s, tx_s, (rx, tx, now)
+
+
+def fmt_rate(bps):
+    if bps >= 1048576:
+        return f"{bps/1048576:.1f}M"
+    if bps >= 1024:
+        return f"{bps/1024:.0f}K"
+    return f"{bps:.0f}B"
 
 
 def get_mem():
@@ -144,14 +241,38 @@ def get_mem():
     return tot - avail, tot
 
 
-def get_cpu_pct(prev):
-    parts = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:8]))
-    idle, total = parts[3] + parts[4], sum(parts)
-    if prev is None:
-        return 0.0, (idle, total)
-    di, dt = idle - prev[0], total - prev[1]
-    pct = 100.0 * (1.0 - (di / dt)) if dt > 0 else 0.0
-    return max(0.0, min(100.0, pct)), (idle, total)
+def get_cpu_stats(prev_map):
+    """Return (overall_pct, [c0..c7 pcts], new_map) from /proc/stat."""
+    cur = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("cpu"):
+            parts = line.split()
+            key = parts[0]
+            nums = list(map(int, parts[1:8]))
+            cur[key] = (nums[3] + nums[4], sum(nums))
+        else:
+            break
+    if prev_map is None:
+        return 0.0, [0.0] * 8, cur
+
+    def pct(k):
+        if k not in cur or k not in prev_map:
+            return 0.0
+        di = cur[k][0] - prev_map[k][0]
+        dt = cur[k][1] - prev_map[k][1]
+        return max(0.0, min(100.0, 100.0 * (1.0 - di / dt))) if dt > 0 else 0.0
+
+    cores = [pct(f"cpu{i}") for i in range(8)]
+    return pct("cpu"), cores, cur
+
+
+def get_peak_ghz():
+    best = 0
+    for i in range(8):
+        raw = read_sys(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq", "")
+        if raw.isdigit():
+            best = max(best, int(raw))
+    return f"{best / 1_000_000:.2f}GHz" if best > 0 else "ARM64"
 
 
 def get_batt():
@@ -160,7 +281,7 @@ def get_batt():
         if p.exists():
             cap = p.read_text().strip()
             st = read_sys(f"/sys/class/power_supply/{name}/status", "")
-            chg = "⚡" if st.lower() == "charging" else ""
+            chg = "+" if st.lower() == "charging" else ""
             return f"{chg}{cap}%"
     return "?%"
 
@@ -182,6 +303,33 @@ def make_bar(pct, width, color):
     return f"\033[{color}m{'━' * filled}\033[0m\033[2m{'─' * (width - filled)}\033[0m"
 
 
+def braille_sparkline(samples, width, height=3):
+    """Render 3-row x `width`-col Braille graph (2 x-samples per col, 4 y-dots per row)."""
+    total_x = width * 2
+    vals = list(samples)[-total_x:]
+    if len(vals) < total_x:
+        vals = [0.0] * (total_x - len(vals)) + vals
+
+    # Braille dot bit positions: left col bits (bottom->top): 0x40,0x04,0x02,0x01; right: 0x80,0x20,0x10,0x08
+    left_bits = [0x40, 0x04, 0x02, 0x01]
+    right_bits = [0x80, 0x20, 0x10, 0x08]
+    max_y = height * 4
+    grid = [[0] * width for _ in range(height)]
+
+    for xi, v in enumerate(vals):
+        # Map 0..100% into 1..max_y dots so even 2-5% idle shows subtle baseline motion
+        dots = max(1, min(max_y, int(round((v / 100.0) * max_y)) if v >= 4 else (1 if v > 0.5 else 0)))
+        col = xi // 2
+        bits = left_bits if (xi % 2 == 0) else right_bits
+        for d in range(dots):
+            row_from_bot = d // 4
+            sub_y = d % 4
+            row_idx = height - 1 - row_from_bot
+            grid[row_idx][col] |= bits[sub_y]
+
+    return ["".join(chr(0x2800 + mask) for mask in row) for row in grid]
+
+
 def last_log_line(log_path):
     try:
         p = Path(log_path)
@@ -193,126 +341,89 @@ def last_log_line(log_path):
         return ""
 
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
-
-
-def vis_len(s):
-    return len(ANSI_RE.sub("", s))
-
-
-def clip(s, n):
-    if n <= 0:
-        return ""
-    return s if len(s) <= n else (s[: max(1, n - 1)] + "…")
-
-
-OMARCHY_MINI = [
-    " ▄   ▄█▄   ▄  ▄▄   ▄▄ ▄ ▄ ▄ ▄",
-    "█ █ █ █ █ █ █ █ █ █   █ █ █ █",
-    "█ █ █ █ █ █▀█ ██▄ █   █▀█ ▀▀█",
-    "█ █ █ █ █ █ █ █ █ █   █ █ ▄ █",
-    " ▀  ▀ ▀ ▀ ▀ ▀ █ █  ▀▀ ▀ ▀  ▀ ",
-]
-
-# Crisp 5-row bold block digits for the Time & Weather page
-BIG_DIGITS = {
-    "0": [" ████ ", "██  ██", "██  ██", "██  ██", " ████ "],
-    "1": ["  ██  ", " ███  ", "  ██  ", "  ██  ", " ████ "],
-    "2": [" ████ ", "    ██", " ████ ", "██    ", "██████"],
-    "3": [" ████ ", "    ██", "  ███ ", "    ██", " ████ "],
-    "4": ["██  ██", "██  ██", "██████", "    ██", "    ██"],
-    "5": ["██████", "██    ", "█████ ", "    ██", "█████ "],
-    "6": [" ████ ", "██    ", "█████ ", "██  ██", " ████ "],
-    "7": ["██████", "    ██", "   ██ ", "  ██  ", "  ██  "],
-    "8": [" ████ ", "██  ██", " ████ ", "██  ██", " ████ "],
-    "9": [" ████ ", "██  ██", " █████", "    ██", " ████ "],
-    ":": ["      ", "  ██  ", "      ", "  ██  ", "      "],
-    "-": ["      ", "      ", " ████ ", "      ", "      "],
-    "°": [" ██ ", " ██ ", "    ", "    ", "    "],
-    " ": ["   ", "   ", "   ", "   ", "   "],
-}
-
-
-def render_big_clock(text):
-    rows = [""] * 5
-    for ch in text:
-        g = BIG_DIGITS.get(ch, BIG_DIGITS[" "])
-        for i in range(5):
-            rows[i] += g[i] + " "
-    return [r[:-1] if r else r for r in rows]
+def weather_icon_char(desc):
+    d = desc.lower()
+    if any(k in d for k in ("thunder", "storm")):
+        return "✦"
+    if any(k in d for k in ("snow", "sleet", "blizzard", "ice")):
+        return "*"
+    if any(k in d for k in ("rain", "drizzle", "shower")):
+        return "☂"
+    if any(k in d for k in ("fog", "mist", "haze")):
+        return "≋"
+    if any(k in d for k in ("cloud", "overcast", "partly", "scattered")):
+        return "☁"
+    return "☀"
 
 
 def weather_art(desc, tick, hour):
-    """Return 5 lines (each exactly 15 visible cols) of 24-bit TrueColor weather art."""
+    """5 rows x exactly 15 visible cols, 100% theme-ANSI compliant (no wide emojis!)."""
     d = desc.lower()
-    Y = "\033[38;2;255;210;63m"   # golden sun
-    O = "\033[38;2;255;155;40m"   # warm orange rays
-    W = "\033[38;2;225;235;250m"  # bright cloud
-    G = "\033[38;2;140;155;180m"  # shaded cloud
-    D = "\033[38;2;95;110;135m"   # storm cloud
-    B = "\033[38;2;90;185;255m"   # rain blue
-    C = "\033[38;2;165;240;255m"  # snow cyan
+    Y = "\033[1;33m"   # theme yellow (sun / lightning)
+    B = "\033[1;34m"   # theme blue (rain)
+    C = "\033[1;36m"   # theme cyan (snow / frost)
+    F = "\033[1m"      # theme bright fg (cloud highlight)
+    M = "\033[2m"      # theme dim (cloud shade)
     R = "\033[0m"
     p = tick % 2
 
     if any(k in d for k in ("thunder", "storm")):
-        bolt = f"{Y}  ⚡  ⚡  {R}" if p == 0 else f"{O}   ⚡  ⚡ {R}"
+        bolt = f"{Y}  ╱╲  ╱╲ {R}" if p == 0 else f"{Y}   ╱╲  ╱╲{R}"
         return [
-            f"   {D}▄▄████▄▄{R}    ",
-            f" {D}▄██████████▄{R}  ",
-            f" {G}▀██████████▀{R}  ",
-            f"   {bolt}    ",
+            f"   {M}▄▄████▄▄{R}    ",
+            f" {M}▄██████████▄{R}  ",
+            f" {F}▀██████████▀{R}  ",
+            f"  {bolt}    ",
             f"  {B}╱  ╱  ╱  ╱{R}   ",
         ]
     if any(k in d for k in ("snow", "sleet", "blizzard", "ice")):
-        s1 = f"{C} *  ❄  *  ❄ {R}" if p == 0 else f"{C}  ❄  *  ❄  *{R}"
-        s2 = f"{C}  ❄  *  ❄  *{R}" if p == 0 else f"{C} *  ❄  *  ❄ {R}"
+        s1 = f"{C}*  ✦  *  ✦ {R}" if p == 0 else f"{C} ✦  *  ✦  *{R}"
+        s2 = f"{C} ✦  *  ✦  *{R}" if p == 0 else f"{C}*  ✦  *  ✦ {R}"
         return [
-            f"   {W}▄▄████▄▄{R}    ",
-            f" {W}▄██████████▄{R}  ",
-            f" {G}▀██████████▀{R}  ",
-            f"  {s1} ",
-            f"  {s2} ",
+            f"   {F}▄▄████▄▄{R}    ",
+            f" {F}▄██████████▄{R}  ",
+            f" {M}▀██████████▀{R}  ",
+            f"  {s1}  ",
+            f"  {s2}  ",
         ]
     if any(k in d for k in ("rain", "drizzle", "shower")):
-        r1 = f"{B} ╱  ╱  ╱  ╱ {R}" if p == 0 else f"{B}  ╱  ╱  ╱  ╱{R}"
-        r2 = f"{B}  ╱  ╱  ╱  ╱{R}" if p == 0 else f"{B} ╱  ╱  ╱  ╱ {R}"
+        r1 = f"{B}╱  ╱  ╱  ╱ {R}" if p == 0 else f"{B} ╱  ╱  ╱  ╱{R}"
+        r2 = f"{B} ╱  ╱  ╱  ╱{R}" if p == 0 else f"{B}╱  ╱  ╱  ╱ {R}"
         return [
-            f"   {G}▄▄████▄▄{R}    ",
-            f" {G}▄██████████▄{R}  ",
-            f" {D}▀██████████▀{R}  ",
-            f"  {r1} ",
-            f"  {r2} ",
+            f"   {F}▄▄████▄▄{R}    ",
+            f" {F}▄██████████▄{R}  ",
+            f" {M}▀██████████▀{R}  ",
+            f"  {r1}  ",
+            f"  {r2}  ",
         ]
     if any(k in d for k in ("fog", "mist", "haze")):
         return [
-            f"   {G}▄▄████▄▄{R}    ",
-            f" {W}▄██████████▄{R}  ",
-            f"  {G}━━━━━━━━━━━{R}  ",
-            f"   {D}━━━━━━━━━{R}   ",
-            f"  {G}━━━━━━━━━━━{R}  ",
+            f"   {F}▄▄████▄▄{R}    ",
+            f" {M}▄██████████▄{R}  ",
+            f"  {F}━━━━━━━━━━━{R}  ",
+            f"   {M}━━━━━━━━━{R}   ",
+            f"  {F}━━━━━━━━━━━{R}  ",
         ]
     if any(k in d for k in ("partly", "scattered")):
-        ray = Y if p == 0 else O
+        ray = Y if p == 0 else F
         return [
             f" {ray}╲ │ ╱{R}         ",
-            f"{ray}─{Y}█████{W}▄▄▄▄{R}     ",
-            f" {ray}╱{W}▄█████████▄{R}  ",
-            f"  {G}▀██████████▀{R} ",
-            f"    {G}▀▀▀▀▀▀▀▀{R}   ",
+            f"{ray}─{Y}█████{F}▄▄▄▄{R}     ",
+            f" {ray}╱{F}▄█████████▄{R}  ",
+            f"  {M}▀██████████▀{R} ",
+            f"    {M}▀▀▀▀▀▀▀▀{R}   ",
         ]
     if any(k in d for k in ("cloud", "overcast")):
         return [
-            f"     {W}▄▄▄▄▄{R}     ",
-            f"  {W}▄▄███████▄▄{R}  ",
-            f" {W}█████████████{R} ",
-            f" {G}▀███████████▀{R} ",
-            f"   {G}▀▀▀▀▀▀▀▀▀{R}   ",
+            f"     {F}▄▄▄▄▄{R}     ",
+            f"  {F}▄▄███████▄▄{R}  ",
+            f" {F}█████████████{R} ",
+            f" {M}▀███████████▀{R} ",
+            f"   {M}▀▀▀▀▀▀▀▀▀{R}   ",
         ]
-    # Clear / Sunny (show crescent moon + twinkling stars at night!)
     if hour < 6 or hour >= 20:
-        st1 = f"{Y}✦{R}" if p == 0 else f"{W}·{R}"
-        st2 = f"{W}·{R}" if p == 0 else f"{Y}✦{R}"
+        st1 = f"{Y}✦{R}" if p == 0 else f"{M}·{R}"
+        st2 = f"{M}·{R}" if p == 0 else f"{Y}✦{R}"
         return [
             f"  {st1}   {Y}▄▄██▀{R}  {st2} ",
             f"     {Y}████▀{R}     ",
@@ -320,31 +431,14 @@ def weather_art(desc, tick, hour):
             f"  {st2}  {Y}████▄{R}     ",
             f"      {Y}▀▀██▄{R}    ",
         ]
-    ray = O if p == 0 else Y
+    ray = Y if p == 0 else C
     return [
         f"    {ray}╲  │  ╱{R}    ",
-        f"   {Y} ▄█████▄ {R}   ",
+        f"    {Y}▄█████▄{R}    ",
         f" {ray}──{Y}█████████{ray}──{R} ",
-        f"   {Y} ▀█████▀ {R}   ",
+        f"    {Y}▀█████▀{R}    ",
         f"    {ray}╱  │  ╲{R}    ",
     ]
-
-
-def weather_icon(desc):
-    d = desc.lower()
-    if any(k in d for k in ("thunder", "storm")):
-        return "⚡", "1;33"
-    if any(k in d for k in ("snow", "sleet", "blizzard", "ice")):
-        return "❄", "1;36"
-    if any(k in d for k in ("rain", "drizzle", "shower")):
-        return "☂", "1;34"
-    if any(k in d for k in ("fog", "mist", "haze")):
-        return "≋", "0;37"
-    if any(k in d for k in ("partly", "scattered")):
-        return "☁", "1;33"
-    if any(k in d for k in ("cloud", "overcast")):
-        return "☁", "1;37"
-    return "☀", "1;33"
 
 
 def load_cached_weather():
@@ -368,7 +462,7 @@ def fetch_weather_once():
         area = raw.get("nearest_area", [{}])[0]
         city = (area.get("areaName", [{}])[0].get("value") or "").strip()
         region = (area.get("region", [{}])[0].get("value") or "").strip()
-        loc = f"{city}, {region}" if (city and region) else (city or "Local")
+        loc = f"{city}, {region}" if (city and region) else (city or "LOCAL")
         days = []
         for d in raw.get("weather", [])[:3]:
             dt = d.get("date", "")
@@ -413,16 +507,19 @@ def start_weather_thread(state):
             if w:
                 state["weather"] = w
             time.sleep(600)
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
+    threading.Thread(target=_loop, daemon=True).start()
 
 
 def find_cover_touch():
     for ev in sorted(Path("/sys/class/input").glob("event*")):
-        name = read_sys(ev / "device/name", "")
-        if name.startswith("gdx_cli"):
+        if read_sys(ev / "device/name", "").startswith("gdx_cli"):
             return f"/dev/input/{ev.name}"
     return None
+
+
+def cover_is_awake():
+    raw = read_sys("/sys/class/leds/lcd-backlight1/brightness", "1")
+    return raw.isdigit() and int(raw) > 0
 
 
 def start_swipe_thread(state, wake_event):
@@ -445,13 +542,13 @@ def start_swipe_thread(state, wake_event):
                         if len(raw) < ev_sz:
                             break
                         _sec, _usec, etype, code, val = struct.unpack(ev_fmt, raw)
-                        if etype == 3:  # EV_ABS
-                            if code == 0x39:  # ABS_MT_TRACKING_ID
+                        if etype == 3:
+                            if code == 0x39:
                                 if val >= 0:
                                     touching = True
                                     sx = sy = cx = cy = None
                                 else:
-                                    if touching and sx is not None and cx is not None:
+                                    if touching and sx is not None and cx is not None and cover_is_awake():
                                         dx = cx - sx
                                         dy = (cy - sy) if (sy is not None and cy is not None) else 0
                                         if abs(dx) > 2000 and abs(dx) > abs(dy) * 1.25:
@@ -459,20 +556,20 @@ def start_swipe_thread(state, wake_event):
                                             state["page"] = (state["page"] + step) % 2
                                             wake_event.set()
                                     touching = False
-                            elif code == 0x35:  # ABS_MT_POSITION_X
+                            elif code == 0x35:
                                 cx = val
                                 if sx is None:
                                     sx = val
-                            elif code == 0x36:  # ABS_MT_POSITION_Y
+                            elif code == 0x36:
                                 cy = val
                                 if sy is None:
                                     sy = val
-                        elif etype == 1 and code == 0x14a:  # EV_KEY BTN_TOUCH
+                        elif etype == 1 and code == 0x14a:
                             if val == 1:
                                 touching = True
                                 sx = sy = cx = cy = None
                             elif val == 0 and touching:
-                                if sx is not None and cx is not None:
+                                if sx is not None and cx is not None and cover_is_awake():
                                     dx = cx - sx
                                     dy = (cy - sy) if (sy is not None and cy is not None) else 0
                                     if abs(dx) > 2000 and abs(dx) > abs(dy) * 1.25:
@@ -483,12 +580,13 @@ def start_swipe_thread(state, wake_event):
             except Exception:
                 time.sleep(1.0)
 
-    t = threading.Thread(target=_loop, daemon=True)
-    t.start()
+    threading.Thread(target=_loop, daemon=True).start()
 
 
 def watch_dashboard():
     prev_cpu = None
+    prev_net = None
+    cpu_hist = deque([0.0] * 68, maxlen=68)
     spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     tick = 0
     state = {"page": 0, "weather": load_cached_weather()}
@@ -496,7 +594,6 @@ def watch_dashboard():
     start_weather_thread(state)
     start_swipe_thread(state, wake_event)
 
-    # Alternate screen buffer (zero scrollback!) + hide cursor + true #000000 OLED black
     old_tty = None
     if sys.stdin.isatty():
         try:
@@ -505,36 +602,42 @@ def watch_dashboard():
         except Exception:
             old_tty = None
 
+    # Alternate screen + hide cursor (zero scrollback!)
     sys.stdout.write("\033[?1049h\033[?25l")
     sys.stdout.flush()
     try:
         while True:
             tsize = shutil.get_terminal_size((70, 28))
             cols, rows = tsize.columns, tsize.lines
-            inner = max(32, cols - 2)
-            cpu, prev_cpu = get_cpu_pct(prev_cpu)
+            inner = max(36, cols - 2)
+            cpu, cores, prev_cpu = get_cpu_stats(prev_cpu)
+            cpu_hist.append(cpu)
+            ghz = get_peak_ghz()
             used_g, tot_g = get_mem()
             mem_pct = 100.0 * used_g / max(tot_g, 0.1)
             du = shutil.disk_usage("/")
             ufs_pct = 100.0 * du.used / max(du.total, 1)
             free_g = du.free / (1024**3)
-            load1 = Path("/proc/loadavg").read_text().split()[0]
             up_s = int(float(Path("/proc/uptime").read_text().split()[0]))
             up_h, up_m = divmod(up_s // 60, 60)
             batt = get_batt()
             temp = get_temp_c()
-            ip_addr, link_lbl = get_ips()
+            ip_addr, link_lbl, net_if = get_ips()
+            rx_s, tx_s, prev_net = get_net_rates(net_if, prev_net)
             jobs = refresh_running(load_jobs())
             running = sum(1 for j in jobs if j["status"] == "RUNNING")
             done_cnt = sum(1 for j in jobs if j["status"] == "DONE")
             fail_cnt = sum(1 for j in jobs if j["status"] == "FAIL")
 
-            def box_top(title=""):
+            def box_top(title="", right_lbl=""):
                 if not title:
                     return f"\033[2m╭{'─' * inner}╮\033[0m"
                 t = f" {title} "
-                rem = max(0, inner - len(t) - 1)
-                return f"\033[2m╭─\033[0m\033[1;36m{t}\033[0m\033[2m{'─' * rem}╮\033[0m"
+                r = f" {right_lbl} " if right_lbl else ""
+                rem = max(0, inner - len(t) - len(r) - 2)
+                if r:
+                    return f"\033[2m╭─\033[0m\033[1;36m{t}\033[0m\033[2m{'─' * rem}{r}─╮\033[0m"
+                return f"\033[2m╭─\033[0m\033[1;36m{t}\033[0m\033[2m{'─' * (rem + 1)}╮\033[0m"
 
             def box_bot():
                 return f"\033[2m╰{'─' * inner}╯\033[0m"
@@ -543,66 +646,82 @@ def watch_dashboard():
                 pad = max(0, inner - vis_len(content))
                 return f"\033[2m│\033[0m{content}{' ' * pad}\033[2m│\033[0m"
 
+            def pad_line(left, right):
+                gap = max(1, cols - vis_len(left) - vis_len(right))
+                return f"{left}{' ' * gap}{right}"
+
+            lines = []
             page = state["page"]
+
             if page == 0:
-                # ── PAGE 0: OMARCHY RUNNER DASHBOARD ──
+                # ── PAGE 0: FRAMELESS HARDWARE RUNNER INSTRUMENT ──
                 if running > 0:
-                    pill_txt = f"{spin[tick % len(spin)]} {running} ACTIVE"
-                    pill_ansi = f"\033[1;33m{pill_txt}\033[0m"
+                    pill = f"\033[7;33m {spin[tick % len(spin)]} {running} ACTIVE \033[0m"
                 else:
-                    pill_txt = "● READY"
-                    pill_ansi = f"\033[1;32m{pill_txt}\033[0m"
+                    dot = "◉" if (tick % 2 == 0) else "○"
+                    pill = f"\033[1;32m{dot} READY\033[0m"
 
-                left_h = " OMARCHY RUNNER"
-                right_h = f"{pill_txt}  {batt}{(' ' + temp) if temp else ''} "
-                gap_h = max(1, inner - len(left_h) - len(right_h))
-                h1 = f"\033[1;36m{left_h}\033[0m{' ' * gap_h}{pill_ansi}  \033[1;37m{batt}\033[0m" + (f" \033[2m{temp}\033[0m " if temp else " ")
-                sub_txt = clip(f" razr-2024 · 8c ARM64 · up {up_h}h{up_m:02d}m", inner)
-                h2 = f"\033[2m{sub_txt}\033[0m"
+                top_l = f"\033[7;36m RUNNER \033[0m  \033[1mssh root@{ip_addr}\033[0m \033[2m· {link_lbl}\033[0m"
+                top_r = f"{pill}  \033[1m{batt}\033[0m" + (f" \033[2m{temp}\033[0m" if temp else "")
+                sub_l = f"\033[2mrazr-2024 · ZERO ANDROID · PID 1 · up {up_h}h{up_m:02d}m\033[0m"
+                sub_r = f"\033[1;35m{ghz}\033[0m"
+                lines.append(pad_line(top_l, top_r))
+                lines.append(pad_line(sub_l, sub_r))
+                lines.append(f"\033[2m{'─' * cols}\033[0m")
 
-                bar_w = max(8, inner - 25)
-                cpu_col = "1;31" if cpu >= 80 else ("1;33" if cpu >= 45 else "1;32")
-                mem_col = "1;31" if mem_pct >= 85 else ("1;33" if mem_pct >= 65 else "1;36")
-                ufs_col = "1;33" if ufs_pct >= 85 else "1;34"
+                # 2-Column Live Telemetry Card (Left: Braille sparkline + bars | Right: 8-Core EQ + Net)
+                left_w = max(22, int(inner * 0.57))
+                right_w = inner - left_w - 3  # 3 for " │ "
 
-                cpu_tail = f"ld {load1}"
-                mem_tail = f"{used_g:.1f}/{tot_g:.0f}G"
-                ufs_tail = f"{free_g:.0f}G free"
-                cpu_r = f" CPU  {make_bar(cpu, bar_w, cpu_col)} {cpu:3.0f}%  \033[2m{cpu_tail:<9}\033[0m"
-                mem_r = f" RAM  {make_bar(mem_pct, bar_w, mem_col)} {mem_pct:3.0f}%  \033[2m{mem_tail:<9}\033[0m"
-                ufs_r = f" UFS  {make_bar(ufs_pct, bar_w, ufs_col)} {ufs_pct:3.0f}%  \033[2m{ufs_tail:<9}\033[0m"
+                spark_w = max(12, left_w - 2)
+                sp_rows = braille_sparkline(cpu_hist, spark_w, height=3)
+                bar_w = max(8, left_w - 19)
+                cpu_c = "1;31" if cpu >= 80 else ("1;33" if cpu >= 45 else "1;32")
+                mem_c = "1;31" if mem_pct >= 85 else ("1;33" if mem_pct >= 65 else "1;36")
+                ufs_c = "1;33" if ufs_pct >= 85 else "1;34"
 
-                ssh_left = f" ssh root@{ip_addr}"
-                ssh_right = f"{link_lbl} "
-                ssh_gap = max(1, inner - len(ssh_left) - len(ssh_right))
-                conn_row = f"\033[1;37m{ssh_left}\033[0m{' ' * ssh_gap}\033[1;35m{ssh_right}\033[0m"
-
-                out = [
-                    "\033[H\033[2J",
-                    box_top(),
-                    box_row(h1),
-                    box_row(h2),
-                    box_bot(),
-                    "",
-                    box_top("SYSTEM"),
-                    box_row(cpu_r),
-                    box_row(mem_r),
-                    box_row(ufs_r),
-                    box_bot(),
-                    "",
-                    box_top("SSH"),
-                    box_row(conn_row),
-                    box_bot(),
-                    "",
+                left_col = [
+                    f" \033[1;36mCPU {cpu:4.1f}%\033[0m  \033[2m30s history\033[0m",
+                    f" \033[{cpu_c}m{sp_rows[0]}\033[0m",
+                    f" \033[{cpu_c}m{sp_rows[1]}\033[0m",
+                    f" \033[{cpu_c}m{sp_rows[2]}\033[0m",
+                    f" \033[1mRAM\033[0m {make_bar(mem_pct, bar_w, mem_c)} \033[1m{used_g:.1f}\033[2m/{tot_g:.0f}G\033[0m",
+                    f" \033[1mUFS\033[0m {make_bar(ufs_pct, bar_w, ufs_c)} \033[1m{free_g:.0f}G\033[2m free\033[0m",
                 ]
 
-                j_title = f"JOBS · {running} run · {done_cnt} ok" + (f" · {fail_cnt} err" if fail_cnt else "")
-                out.append(box_top(clip(j_title, inner - 4)))
+                # 8-core mini equalizer (4 little + 4 big)
+                eq_chars = []
+                for idx, cv in enumerate(cores):
+                    lv = min(7, int(cv / 12.5)) if cv >= 2 else 0
+                    cc = "1;31" if cv >= 80 else ("1;33" if cv >= 45 else ("1;36" if idx >= 4 else "1;32"))
+                    eq_chars.append(f"\033[{cc}m{EQ_BLOCKS[lv]}\033[0m")
+                eq_str = " ".join(eq_chars[:4]) + "  " + " ".join(eq_chars[4:])
+                peak_core = max(cores) if cores else 0.0
+                net_str = f"\033[1;32m↓{fmt_rate(rx_s)}\033[0m \033[1;35m↑{fmt_rate(tx_s)}\033[0m\033[2m/s\033[0m"
+
+                right_col = [
+                    f"\033[1;36m8-CORE EQ\033[0m \033[2m4L+4B\033[0m",
+                    f"{eq_str}",
+                    f"\033[2m0 1 2 3  4 5 6 7\033[0m",
+                    f"\033[2mPeak\033[0m \033[1m{peak_core:4.0f}%\033[0m \033[2m·\033[0m \033[1;35m{ghz}\033[0m",
+                    f"\033[2mNet \033[0m {net_str}",
+                    f"\033[2mOLED\033[0m \033[1;32mDual KMS/DRM\033[0m",
+                ]
+
+                lines.append(box_top("TELEMETRY", "MT6878"))
+                for l_s, r_s in zip(left_col, right_col):
+                    l_pad = " " * max(0, left_w - vis_len(l_s))
+                    r_pad = " " * max(0, right_w - vis_len(r_s))
+                    lines.append(box_row(f"{l_s}{l_pad} \033[2m│\033[0m {r_s}{r_pad}"))
+                lines.append(box_bot())
+                lines.append("")
+
+                # Compact Jobs Card (up to 3 jobs + live ▸ output tail)
+                j_right = f"{running} run · {done_cnt} ok" + (f" · {fail_cnt} err" if fail_cnt else "")
+                lines.append(box_top("JOBS", j_right))
                 if not jobs:
-                    idle1 = clip(" No jobs yet — offload over SSH:", inner)
-                    idle2 = clip(' omarchy-runner submit "<cmd>"', inner)
-                    out.append(box_row(f"\033[2m{idle1}\033[0m"))
-                    out.append(box_row(f"\033[0;36m{idle2}\033[0m"))
+                    lines.append(box_row(" \033[2mIdle — offload work over SSH:\033[0m"))
+                    lines.append(box_row(' \033[1;36momarchy-runner submit --name bench "<cmd>"\033[0m'))
                 else:
                     recent = jobs[-2:][::-1]
                     for idx, j in enumerate(recent):
@@ -613,107 +732,103 @@ def watch_dashboard():
                             ic, ic_c = "✓", "1;32"
                         else:
                             ic, ic_c = "✗", "1;31"
-                        meta = f" {ic} #{j['id']} {dur:4.1f}s "
-                        cmd_s = clip(j["cmd"], inner - len(meta) - 1)
-                        line_s = f" \033[{ic_c}m{ic}\033[0m \033[1;37m#{j['id']}\033[0m \033[2m{dur:4.1f}s\033[0m {cmd_s}"
-                        out.append(box_row(line_s))
+                        jname = friendly_job_name(j)
+                        left_j = f" \033[{ic_c}m{ic}\033[0m \033[1m#{j['id']} {clip(jname, 22)}\033[0m"
+                        right_j = f"\033[2m{dur:5.2f}s \033[0m"
+                        mid_gap = max(1, inner - vis_len(left_j) - vis_len(right_j))
+                        lines.append(box_row(f"{left_j}{' ' * mid_gap}{right_j}"))
                         if idx == 0:
                             preview = last_log_line(j.get("log", ""))
                             if preview:
-                                pv_prefix = "   └ "
-                                pv_txt = clip(preview, inner - len(pv_prefix) - 1)
-                                out.append(box_row(f"\033[2m{pv_prefix}\033[0;36m{pv_txt}\033[0m"))
-                out.append(box_bot())
-                dots = "\033[1;36m●\033[0m \033[2m○  swipe ⇄\033[0m"
-            else:
-                # ── PAGE 1: TIME & LIVE WEATHER DASHBOARD ──
-                lt = time.localtime()
-                hhmm = time.strftime("%I:%M", lt)
-                ampm = time.strftime("%p", lt)
-                sec_s = time.strftime(":%S", lt)
-                date_s = time.strftime("%A, %b %d", lt)
+                                pv_txt = clip(preview, inner - 5)
+                                lines.append(box_row(f"   \033[1;36m▸\033[0m \033[1m{pv_txt}\033[0m"))
+                lines.append(box_bot())
+                dock_ind = "\033[1;36m━━\033[0m \033[2m──  1/2 ⇄\033[0m"
 
-                clock_lines = render_big_clock(hhmm)
-                out = ["\033[H\033[2J", box_top(f"CLOCK · {date_s}")]
-                for i, cl in enumerate(clock_lines):
-                    if i == 0:
-                        suffix = f"  \033[1;36m{ampm}\033[0m \033[2m{sec_s}\033[0m"
-                    elif i == 2:
-                        suffix = f"  \033[1;37m{batt}\033[0m" + (f" \033[2m{temp}\033[0m" if temp else "")
-                    elif i == 4:
-                        run_s = f"{running} job active" if running else "runner ready"
-                        run_c = "1;33" if running else "1;32"
-                        suffix = f"  \033[{run_c}m● {run_s}\033[0m"
-                    else:
-                        suffix = ""
-                    out.append(box_row(f"  \033[1;37m{cl}\033[0m{suffix}"))
-                out.append(box_bot())
-                out.append("")
+            else:
+                # ── PAGE 1: BEVELED CLOCK & THEME-COMPLIANT WEATHER ──
+                lt = time.localtime()
+                sep = ":" if (tick % 2 == 0) else "."
+                hhmm = time.strftime(f"%I{sep}%M", lt)
+                ampm = time.strftime("%p", lt)
+                sec_i = lt.tm_sec
+                date_s = time.strftime("%A · %b %d, %Y", lt)
+
+                top_l = f"\033[7;35m CLOCK \033[0m  \033[1m{date_s}\033[0m"
+                top_r = f"\033[1m{batt}\033[0m" + (f" \033[2m{temp}\033[0m" if temp else "")
+                lines.append(pad_line(top_l, top_r))
+                lines.append(f"\033[2m{'─' * cols}\033[0m")
+
+                clk_lines = render_digits(hhmm)
+                sec_bar = make_bar(sec_i / 59.0 * 100.0, 12, "1;36")
+                run_s = f"{spin[tick % len(spin)]} {running} active" if running else "◉ runner ready"
+                run_c = "1;33" if running else "1;32"
+                clk_meta = [
+                    f"\033[7;36m {ampm} \033[0m  \033[2m:{sec_i:02d}\033[0m",
+                    f"{sec_bar}",
+                    "",
+                    f"\033[{run_c}m{run_s}\033[0m",
+                    f"\033[2m{ghz} · {free_g:.0f}G free\033[0m",
+                ]
+                lines.append(box_top("TIME"))
+                for i in range(5):
+                    lines.append(box_row(f"   \033[1m{clk_lines[i]}\033[0m     {clk_meta[i]}"))
+                lines.append(box_bot())
+                lines.append("")
 
                 w = state.get("weather")
-                w_loc = w["loc"] if w else "WEATHER"
+                # Privacy-safe location label by default; override with OMARCHY_LOC="City, ST"
+                loc_override = os.environ.get("OMARCHY_LOC", "").strip()
+                w_loc = loc_override if loc_override else "LOCAL"
                 age_s = ""
                 if w:
                     age_m = max(0, int((time.time() - w.get("ts", time.time())) // 60))
-                    age_s = " · live" if age_m < 2 else f" · {age_m}m"
-                out.append(box_top(clip(f"WEATHER · {w_loc}{age_s}", inner - 4)))
+                    age_s = "live" if age_m < 2 else f"{age_m}m ago"
+                lines.append(box_top(f"WEATHER · {w_loc}", age_s))
                 if not w:
-                    out.append(box_row("  \033[2mFetching live weather…\033[0m"))
-                    out.append(box_row("  \033[2m(Requires internet over USB-C / Wi-Fi)\033[0m"))
+                    lines.append(box_row("  \033[2mFetching live weather…\033[0m"))
                 else:
-                    art_lines = weather_art(w["desc"], tick, lt.tm_hour)
+                    art = weather_art(w["desc"], tick, lt.tm_hour)
                     tf = str(w.get("temp_f", "?"))
-                    temp_lines = render_big_clock(f"{tf}°")
-                    # Temperature tint by warmth
-                    try:
-                        tv = int(tf)
-                        t_col = "\033[38;2;255;120;90m" if tv >= 80 else (
-                            "\033[38;2;255;210;90m" if tv >= 65 else (
-                            "\033[38;2;130;220;255m" if tv <= 40 else "\033[1;37m"))
-                    except Exception:
-                        t_col = "\033[1;37m"
-
-                    hi_lo = ""
-                    if w.get("days"):
-                        d0 = w["days"][0]
-                        hi_lo = f"H {d0['hi']}° / L {d0['lo']}°"
-                    info_col = [
+                    tl = render_digits(f"{tf}°")
+                    hi_lo = f"H {w['days'][0]['hi']}° / L {w['days'][0]['lo']}°" if w.get("days") else ""
+                    info = [
                         f"\033[1;36m{clip(w['desc'], 20)}\033[0m",
-                        f"\033[0;37mFeels {w['feels_f']}°F\033[0m",
-                        f"\033[0;37m{hi_lo}\033[0m" if hi_lo else "",
+                        f"\033[1mFeels {w['feels_f']}°F\033[0m",
+                        f"\033[2m{hi_lo}\033[0m" if hi_lo else "",
                         f"\033[2mWind {w['wind_mph']} mph {w['wind_dir']}\033[0m",
                         f"\033[2mHumidity {w['hum']}%\033[0m",
                     ]
                     for i in range(5):
-                        f_unit = "\033[2mF\033[0m" if i == 0 else " "
-                        row_s = f" {art_lines[i]}  {t_col}{temp_lines[i]}\033[0m{f_unit}   {info_col[i]}"
-                        out.append(box_row(row_s))
+                        f_u = "\033[2mF\033[0m" if i == 0 else " "
+                        lines.append(box_row(f" {art[i]}   \033[1;33m{tl[i]}\033[0m{f_u}    {info[i]}"))
 
                     if w.get("days"):
-                        out.append(box_row(""))
-                        fc_parts = []
+                        lines.append(box_row(f"\033[2m{'─' * inner}\033[0m"))
+                        col_w = (inner - 4) // 3
+                        cells = []
                         for d in w["days"][:3]:
-                            dic, _ = weather_icon(d.get("desc", ""))
-                            fc_parts.append(f"{d['day']} {dic} {d['hi']}°/{d['lo']}°")
-                        fc_line = "  " + "     ".join(fc_parts)
-                        out.append(box_row(f"\033[1;34m{clip(fc_line, inner)}\033[0m"))
-                out.append(box_bot())
-                dots = "\033[2m○\033[0m \033[1;36m●\033[0m \033[2m swipe ⇄\033[0m"
+                            ic = weather_icon_char(d.get("desc", ""))
+                            cell = f" \033[1m{d['day']}\033[0m \033[1;36m{ic}\033[0m \033[1m{d['hi']}°\033[0m\033[2m/{d['lo']}°\033[0m"
+                            cells.append(cell + " " * max(0, col_w - vis_len(cell)))
+                        lines.append(box_row(" \033[2m│\033[0m".join(cells)))
+                lines.append(box_bot())
+                dock_ind = "\033[2m──\033[0m \033[1;36m━━  2/2 ⇄\033[0m"
 
-            # Bottom-left pixel-block OMARCHY logo + page indicator in pocket next to cameras
+            # Bottom-left camera pocket: OMARCHY pixel logo + modern page bar
             logo_block = [f" \033[1;32m{ln}\033[0m" for ln in OMARCHY_MINI]
-            logo_block.append(f" {dots}")
-            used_lines = len(out) - 1
-            gap_lines = rows - used_lines - len(logo_block) - 1
-            if gap_lines >= 1:
-                out.extend([""] * gap_lines)
-                out.extend(logo_block)
+            logo_block.append(f" {dock_ind}")
+            gap_lines = rows - len(lines) - len(logo_block) - 1
+            if gap_lines >= 0:
+                lines.extend([""] * gap_lines)
+                lines.extend(logo_block)
 
-            sys.stdout.write("\n".join(out))
+            # Synchronized flicker-free frame paint (DEC 2026 + home + clear-to-EOL + clear-below)
+            frame = "\033[?2026h\033[H" + "\r\n".join(ln + "\033[K" for ln in lines[:rows]) + "\033[J\033[?2026l"
+            sys.stdout.write(frame)
             sys.stdout.flush()
             tick += 1
 
-            # Wait up to 1s, waking immediately on touch swipe or keyboard Left/Right/Tab/Space
             deadline = time.monotonic() + 1.0
             while True:
                 if wake_event.is_set():
@@ -743,19 +858,30 @@ def watch_dashboard():
         sys.stdout.flush()
 
 
+def parse_submit_args(args):
+    name = None
+    if len(args) >= 3 and args[0] == "--name":
+        name = args[1]
+        args = args[2:]
+    return name, " ".join(args)
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         return
     cmd = sys.argv[1]
     if cmd == "submit" and len(sys.argv) >= 3:
-        submit_job(" ".join(sys.argv[2:]), sync=False)
+        name, shell_cmd = parse_submit_args(sys.argv[2:])
+        submit_job(shell_cmd, sync=False, name=name)
     elif cmd == "run" and len(sys.argv) >= 3:
-        submit_job(" ".join(sys.argv[2:]), sync=True)
+        name, shell_cmd = parse_submit_args(sys.argv[2:])
+        submit_job(shell_cmd, sync=True, name=name)
     elif cmd == "list":
         for j in refresh_running(load_jobs())[-15:]:
             dur = (j["ended"] or time.time()) - j["started"]
-            print(f"#{j['id']:<3d} {j['status']:<7s} rc={str(j.get('rc')):<4s} {dur:6.1f}s  {j['cmd']}")
+            lbl = friendly_job_name(j)
+            print(f"#{j['id']:<3d} {j['status']:<7s} rc={str(j.get('rc')):<4s} {dur:6.2f}s  [{lbl}] {j['cmd']}")
     elif cmd == "logs" and len(sys.argv) >= 3:
         p = LOG_DIR / f"job-{sys.argv[2]}.log"
         print(p.read_text() if p.exists() else f"No log for job {sys.argv[2]}")
