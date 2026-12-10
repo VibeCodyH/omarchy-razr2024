@@ -3,7 +3,7 @@
 omarchy-powermenu — Touch & keyboard floating Power Menu for bare-metal Razr 2024.
 Triggered by long-pressing the physical Power button (~0.9s).
 """
-import os, re, select, shutil, subprocess, sys, termios, time, tty
+import os, re, select, shutil, signal, subprocess, sys, termios, time, tty
 from pathlib import Path
 
 SGR_MOUSE_RE = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])")
@@ -72,7 +72,7 @@ def draw(selected, cols, rows):
     out.append(f"{pad_l}\033[2m│{hint}│\033[0m")
     out.append(f"{pad_l}\033[2m╰{'─' * bw}╯\033[0m")
 
-    sys.stdout.write("\n".join(out))
+    sys.stdout.write("\r\n".join(out))
     sys.stdout.flush()
     return hitboxes
 
@@ -82,17 +82,26 @@ def main():
     old_tty = None
     if sys.stdin.isatty():
         old_tty = termios.tcgetattr(fd)
-        tty.setraw(fd)
+        tty.setcbreak(fd)
     # Alternate screen + hide cursor + enable SGR mouse/touch click reporting
     sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
     sys.stdout.flush()
+    time.sleep(0.08)  # let Sway apply floating resize before first draw
     selected = 2  # default highlight on Cancel for safety
     buf = ""
+    resized = [False]
+    signal.signal(signal.SIGWINCH, lambda *_: resized.__setitem__(0, True))
     try:
         while True:
-            ts = shutil.get_terminal_size((34, 16))
+            resized[0] = False
+            ts = shutil.get_terminal_size((36, 15))
             hitboxes = draw(selected, ts.columns, ts.lines)
-            rlist, _, _ = select.select([fd], [], [], 30.0)
+            try:
+                rlist, _, _ = select.select([fd], [], [], 30.0)
+            except InterruptedError:
+                continue
+            if resized[0]:
+                continue
             if not rlist:
                 return  # auto-dismiss after 30s idle
             chunk = os.read(fd, 64).decode("latin1", errors="ignore")

@@ -148,7 +148,7 @@ def close_powermenu():
 def open_powermenu():
     close_powermenu()
     time.sleep(0.05)
-    swaymsg('exec foot -o scrollback.lines=0 -f "JetBrainsMono Nerd Font:size=18" -T "Omarchy-PowerMenu" -e /usr/local/bin/omarchy-powermenu')
+    swaymsg('exec foot -o scrollback.lines=0 -o colors-dark.alpha=0.97 -f "JetBrainsMono Nerd Font:size=18" -T "Omarchy-PowerMenu" -e /usr/local/bin/omarchy-powermenu')
     log("-> POWER MENU opened")
 
 def find_power_dev():
