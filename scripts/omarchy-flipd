@@ -71,11 +71,16 @@ def output_is_active(name):
 def pq_bypass():
     subprocess.run(["/usr/local/bin/omarchy-pq-bypass"], stderr=subprocess.DEVNULL)
 
+def ensure_cover_runner():
+    r = subprocess.run(["pgrep", "-f", "omarchy-runner watch"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        swaymsg('workspace 2; exec foot -T "Omarchy-Runner" -e /usr/local/bin/omarchy-runner watch')
+
 def switch_to_cover():
     t0 = time.monotonic()
     set_bl(BL_INNER, 0)
-    swaymsg("output DSI-1 disable")
-    time.sleep(0.12)
+    swaymsg("output DSI-1 disable; output DSI-2 disable")
+    time.sleep(0.14)
     pq_bypass()
     swaymsg("output DSI-2 enable power on")
     time.sleep(0.12)
@@ -86,14 +91,15 @@ def switch_to_cover():
     time.sleep(0.22)
     pq_bypass()
     swaymsg("workspace 2; move workspace to output DSI-2; workspace 2")
+    ensure_cover_runner()
     set_bl(BL_COVER, 12000, bounce=True)
     log(f"-> CLOSED (live 3.6\" cover Sway) in {time.monotonic()-t0:.2f}s active={output_is_active('DSI-2')}")
 
 def switch_to_inner():
     t0 = time.monotonic()
     set_bl(BL_COVER, 0)
-    swaymsg("output DSI-2 disable")
-    time.sleep(0.12)
+    swaymsg("output DSI-2 disable; output DSI-1 disable")
+    time.sleep(0.14)
     swaymsg("output DSI-1 enable power on")
     time.sleep(0.12)
     if not output_is_active("DSI-1"):

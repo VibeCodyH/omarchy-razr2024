@@ -1,0 +1,77 @@
+#!/bin/bash
+# Standalone bare-metal Omarchy 4.0 Runner boot entrypoint
+# Invoked automatically by PID 1 initramfs after mounting persistent UFS userdata (/dev/sdc93)
+export HOME=/root USER=root XDG_RUNTIME_DIR=/run/user/0
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+log() { echo "[omarchy-boot $(date +%H:%M:%S)] $*"; }
+log "=== Starting standalone persistent Omarchy 4.0 Runner ==="
+
+echo "omarchy-razr" > /proc/sys/kernel/hostname 2>/dev/null || true
+mkdir -p /run/user/0 /run/sshd /run/udev/data /var/log/omarchy-runner /var/lib/omarchy-runner
+chmod 700 /run/user/0
+
+# Load Goodix touchscreen drivers for both OLEDs from persistent /opt/razr-vendor/modules
+MODDIR=/opt/razr-vendor/modules
+for m in mmi_info.ko mmi_relay.ko sensors_class.ko touchscreen_u_mmi.ko goodix_brl_u_mmi.ko goodix_gt96x_u_mmi.ko; do
+  [ -f "$MODDIR/$m" ] && insmod "$MODDIR/$m" 2>/dev/null || true
+done
+
+# Wait up to 8s for BOTH inner (goodix_ts) and cover (gdx_cli_0) touchscreens to finish firmware probe
+for _i in $(seq 1 40); do
+  if grep -qs "^goodix_ts$" /sys/class/input/event*/device/name 2>/dev/null && \
+     grep -qs "^gdx_cli" /sys/class/input/event*/device/name 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Recreate /dev/input/event* nodes & tag for libinput (zero udevd daemon needed)
+mkdir -p /dev/input
+for ev in /sys/class/input/event*; do
+  [ -f "$ev/dev" ] || continue
+  bn=$(basename "$ev")
+  IFS=: read -r maj min < "$ev/dev"
+  rm -f "/dev/input/$bn"
+  mknod -m 666 "/dev/input/$bn" c "$maj" "$min" 2>/dev/null || true
+  name=$(cat "$ev/device/name" 2>/dev/null || true)
+  case "$name" in
+    gpio-keys|mtk-pmic-keys)
+      printf 'E:ID_INPUT=1\nE:ID_INPUT_KEY=1\nE:ID_INPUT_KEYBOARD=1\nE:ID_SEAT=seat0\nG:seat\n' > "/run/udev/data/c${maj}:${min}"
+      ;;
+    goodix_ts|gdx_cli*)
+      printf 'E:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\nE:ID_SEAT=seat0\nG:seat\n' > "/run/udev/data/c${maj}:${min}"
+      ;;
+  esac
+done
+
+# Start OpenSSH server (key auth on port 22, IPv4)
+nohup /usr/bin/sshd -D -o AddressFamily=inet >/var/log/sshd.log 2>&1 </dev/null &
+log "sshd listening on port 22"
+
+# Apply saved Omarchy theme + CRTC 3 TDSHP1 PQ bypass
+CUR_THEME=$(/usr/local/bin/omarchy-theme --current 2>/dev/null || echo hackerman)
+/usr/local/bin/omarchy-theme --init "$CUR_THEME" >/dev/null 2>&1 || true
+/usr/local/bin/omarchy-pq-bypass
+
+# Launch persistent dual-OLED Sway 1.12 with native drm + libinput
+export LIBSEAT_BACKEND=noop
+export WLR_BACKENDS=drm,libinput
+export WLR_DRM_DEVICES=/dev/dri/card0
+export WLR_RENDERER=pixman
+export WLR_NO_HARDWARE_CURSORS=1
+export WLR_DRM_NO_MODIFIERS=1
+rm -f /run/user/0/sway-ipc.*.sock
+nohup dbus-run-session -- sway --unsupported-gpu -c /root/.config/sway/config >/tmp/baremetal-sway.log 2>&1 </dev/null &
+
+for i in $(seq 1 40); do
+  ls /run/user/0/sway-ipc.*.sock >/dev/null 2>&1 && break
+  sleep 0.1
+done
+sleep 1.0
+
+# Start magnetic Hall-sensor (GPIO4 + GPIO30) automatic flip daemon
+rm -f /tmp/omarchy-flipd.log
+nohup /usr/bin/python3 /usr/local/bin/omarchy-flipd >/dev/null 2>&1 </dev/null &
+log "Standalone Omarchy 4.0 Runner boot complete!"

@@ -1,14 +1,11 @@
 #!/omarchy/bin/busybox sh
-# Bare-metal PID 1 init for Motorola Razr 2024 (aito / MT6878)
-# Runs on top of the stock Android 14 GKI 6.1 kernel + vendor_boot modules with ZERO Android userspace.
 export PATH=/omarchy/bin:/sbin:/system/bin
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev
-mkdir -p /dev/pts /dev/dri /dev/shm /run /tmp /sys/kernel/config /sys/fs/pstore
+mkdir -p /dev/pts /dev/dri /run /tmp /sys/kernel/config /sys/fs/pstore
 mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
 mount -t configfs none /sys/kernel/config 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
 
@@ -30,17 +27,20 @@ log() {
 log "=== BARE-METAL OMARCHY INIT STARTED (PID $$) ==="
 log "Kernel: $(uname -a)"
 
-# First-stage vendor kernel modules from vendor_boot ramdisk
+# Load all vendor first-stage kernel modules in exact modules.load order
 if [ -f /lib/modules/modules.load ]; then
-  log "Loading first-stage vendor kernel modules..."
+  log "Loading vendor kernel modules..."
   while read -r mod; do
     [ -z "$mod" ] && continue
     case "$mod" in \#*) continue ;; esac
-    [ -f "/lib/modules/$mod" ] && insmod "/lib/modules/$mod" 2>>/tmp/mod.err || true
+    if [ -f "/lib/modules/$mod" ]; then
+      insmod "/lib/modules/$mod" 2>>/tmp/mod.err || true
+    fi
   done < /lib/modules/modules.load
-  log "First-stage modules loaded ($(lsmod | wc -l) total)."
+  log "Finished loading vendor modules ($(lsmod | wc -l) loaded)."
 fi
 
+# Helper to mknod char devices from /sys
 mknod_char() {
   devpath="$1"
   sysdev="$2"
@@ -51,7 +51,7 @@ mknod_char() {
   fi
 }
 
-# Keep MediaTek hardware watchdog fed so the SoC stays up indefinitely
+# Pet MediaTek watchdog so it never resets us
 for sw in /sys/class/watchdog/watchdog*; do
   [ -f "$sw/dev" ] || continue
   dn="/dev/$(basename "$sw")"
@@ -62,8 +62,9 @@ for sw in /sys/class/watchdog/watchdog*; do
 done
 
 sleep 1
+mknod_char /dev/dri/card0 /sys/class/drm/card0
 
-# Force USB-C peripheral/device role on MediaTek MTU3 controller
+# Force USB-C role to peripheral/device if exposed
 for r in /sys/class/usb_role/*/role; do
   [ -w "$r" ] && { echo device > "$r" 2>/dev/null || true; log "Set $r -> device"; }
 done
@@ -71,7 +72,7 @@ for m in /sys/devices/platform/*extcon*/mode /sys/devices/platform/soc/*usb*/mod
   [ -w "$m" ] && { echo 1 > "$m" 2>/dev/null || true; log "Set $m -> 1"; }
 done
 
-# Configure USB-C Composite Gadget (CDC-NCM Ethernet 172.16.42.1/24 + CDC-ACM Serial)
+# Configure USB-C Composite Gadget (CDC-NCM Ethernet 172.16.42.1 + CDC-ACM Serial)
 setup_usb() {
   G=/sys/kernel/config/usb_gadget/g1
   mkdir -p "$G" || { log "Failed mkdir $G"; return 1; }
@@ -106,6 +107,7 @@ setup_usb() {
     log "Binding USB gadget to UDC: $UDC"
     echo "$UDC" > "$G/UDC" 2>>/tmp/usb.err || log "UDC bind error: $(cat /tmp/usb.err)"
     sleep 1
+    # Re-assert device role after binding UDC
     for r in /sys/class/usb_role/*/role; do
       [ -w "$r" ] && echo device > "$r" 2>/dev/null || true
     done
@@ -149,7 +151,8 @@ setup_usb
       [ "$before" = "$after" ] && break
     done
   fi
-  mkdir -p /dev/dri /dev/input
+  mkdir -p /dev/dri /dev/input /dev/shm
+  mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
   mknod_char /dev/dri/card0 /sys/class/drm/card0
   for ev in /sys/class/input/event*; do
     [ -f "$ev/dev" ] || continue
@@ -159,6 +162,32 @@ setup_usb
   echo "helper:MTK_DRM_OPT_ESD_CHECK_RECOVERY,0" > /sys/kernel/debug/mtkfb 2>/dev/null || true
   echo "helper:MTK_DRM_OPT_ESD_CHECK_SWITCH,0" > /sys/kernel/debug/mtkfb 2>/dev/null || true
   log "Bare-metal hardware bring-up complete ($(lsmod | wc -l) modules)."
+
+  # Mount persistent 214 GiB UFS userdata (PARTNAME=userdata) and boot standalone Omarchy 4.0!
+  UD_UEVENT=$(grep -l '^PARTNAME=userdata$' /sys/block/sd*/sd*/uevent 2>/dev/null | head -n 1)
+  if [ -n "$UD_UEVENT" ]; then
+    UD_DIR=$(dirname "$UD_UEVENT")
+    IFS=: read -r maj min < "$UD_DIR/dev"
+    [ -b /dev/userdata ] || mknod -m 600 /dev/userdata b "$maj" "$min"
+    mkdir -p /mnt/arch
+    if mount -t ext4 -o noatime /dev/userdata /mnt/arch 2>>/tmp/init.log; then
+      log "Mounted persistent UFS userdata (/dev/userdata -> /mnt/arch)"
+      mount -t proc proc /mnt/arch/proc 2>/dev/null || true
+      mount -t sysfs sysfs /mnt/arch/sys 2>/dev/null || true
+      mkdir -p /mnt/arch/sys/kernel/debug
+      mount --bind /sys/kernel/debug /mnt/arch/sys/kernel/debug 2>/dev/null || true
+      mount --bind /dev /mnt/arch/dev 2>/dev/null || true
+      mkdir -p /mnt/arch/dev/pts /mnt/arch/dev/shm /mnt/arch/run/user/0
+      mount -t devpts devpts /mnt/arch/dev/pts 2>/dev/null || true
+      mount -t tmpfs tmpfs /mnt/arch/dev/shm 2>/dev/null || true
+      if [ -x /mnt/arch/usr/local/bin/omarchy-boot ]; then
+        log "Launching standalone /usr/local/bin/omarchy-boot..."
+        chroot /mnt/arch /usr/local/bin/omarchy-boot >/tmp/omarchy-boot.log 2>&1 &
+      fi
+    else
+      log "NOTE: /dev/userdata not ext4 yet; staying in bare-metal USB shell."
+    fi
+  fi
 ) &
 
 while true; do

@@ -1,6 +1,10 @@
-# Omarchy 4.0 on Motorola Razr 2024 (`aito` / `MT6878`) — Bare-Metal Linux
+# Omarchy 4.0 on Motorola Razr 2024 (`aito` / `MT6878`) — Bare-Metal Linux Runner Box
 
-**Zero Android.** PID 1 is Linux (`/init`), running native **Arch Linux ARM + Wayland (Sway 1.12) + Waybar + Omarchy 4.0** (all 24 official themes) directly on `/dev/dri/card0` across **both OLED displays** of the Motorola Razr 2024 / Razr 50 (`XT2453`), with **automatic flip-phone display switching** driven by the real magnetic Hall sensors and live touchscreen support on both screens.
+**Zero Android.** PID 1 is Linux (`/init`), cold-booting standalone from a persistent **214 GiB `ext4` UFS rootfs (`userdata`)** directly into **Arch Linux ARM + OpenSSH + Wayland (Sway 1.12) + Waybar + Omarchy 4.0** (all 24 official themes) on `/dev/dri/card0` across **both OLED displays** of the Motorola Razr 2024 / Razr 50 (`XT2453`).
+
+- **Flip closed:** 3.6" outer cover OLED (`DSI-2`) shows a live **Omarchy Runner** status dashboard (`omarchy-runner watch` — CPU/load, RAM, UFS storage, battery, SSH IP, active/recent offloaded ARM64 jobs) framed cleanly above the dual cameras.
+- **Flip open:** 6.9" 120 Hz inner OLED (`DSI-1`) wakes automatically via the real magnetic Hall sensors (`GPIO4` + `GPIO30`) with `btop` + an interactive Omarchy terminal and full touch + button support.
+- **Over USB-C:** Offload builds, scripts, and ARM64 compute jobs directly over SSH (`ssh root@172.16.42.1 omarchy-runner submit "..."`) with **zero PC streaming** and **zero Android**.
 
 Inspired by ["Omarchy on Apple TV"](https://x.com/tcballard) — *can it run Omarchy?*
 
@@ -10,13 +14,14 @@ Inspired by ["Omarchy on Apple TV"](https://x.com/tcballard) — *can it run Oma
 |---|---|---|
 | **SoC** | MediaTek Dimensity 7300X (`MT6878`, 8-core ARM64) | Working (all 8 cores) |
 | **RAM** | 8 GB LPDDR4X (~7.01 GiB usable) | Working |
-| **Storage** | 256 GB Micron UFS (`sda`/`sdb`/`sdc`) | Working (read-only `vendor_dlkm_a` / `vendor_a` mount) |
+| **Storage** | 256 GB Micron UFS (`sda`/`sdb`/`sdc`) | Working — persistent **214 GiB `ext4` rootfs** on `userdata` (`/dev/sdc93`), auto-mounted at cold boot |
 | **Inner OLED (`DSI-1`)** | 6.9" CSOT NT37707 `1080x2640 @ 120.13 Hz` | Working — live Sway 1.12 + Waybar + `btop` |
-| **Outer Cover OLED (`DSI-2`)** | 3.6" CSOT NT37705 `1056x1066 @ 60/90 Hz` (`CRTC 3`) | Working — 100% artifact-free live Sway 1.12 via `TDSHP1` PQ bypass |
+| **Outer Cover OLED (`DSI-2`)** | 3.6" CSOT NT37705 `1056x1066 @ 60/90 Hz` (`CRTC 3`) | Working — 100% artifact-free live Sway 1.12 (`TDSHP1` PQ bypass) + live `omarchy-runner watch` dashboard |
 | **Magnetic Flip Hinge** | Dual Hall-effect EINT switches (`GPIO4` & `GPIO30`) | Working — automatic flip open/close switching (~0.6 s) via `omarchy-flipd` |
 | **Touchscreens (Both)** | Goodix GT9916S (`goodix_ts`, SPI3) & Marseille (`gdx_cli_0`, SPI4) | Working natively via `WLR_BACKENDS=drm,libinput` |
 | **Hardware Buttons** | `gpio-keys` (`Volume Up`) & `mtk-pmic-keys` (`Volume Down` / `Power`) | Working — Vol+ / Vol- cycle all 24 official Omarchy 4.0 themes live |
-| **USB-C** | MediaTek MTU3 (`11201000.usb0`) | Working — CDC-NCM Ethernet (`172.16.42.1/24`) + CDC-ACM Serial (`/dev/ttyACM0`) |
+| **USB-C & SSH** | MediaTek MTU3 (`11201000.usb0`) | Working — CDC-NCM Ethernet (`172.16.42.1/24`), OpenSSH (`ssh root@172.16.42.1`), + CDC-ACM Serial (`/dev/ttyACM0`) |
+| **Wi-Fi (CONNSYS)** | MediaTek `wlan_drv_gen4m_6878` | WIP — module loads (`rc=0` with `rfkill.ko` + `cfg80211.ko`), awaiting CONNSYS reserved-memory DTB node (`vbmeta --flags 3` skips LK mblock) |
 | **Mainline Framebuffer** | Verified from live `/proc/device-tree` (`mblock-15-framebuffer`) | `0xfd3df000`, size `0x02c20000` (44 MiB) |
 
 ## Architecture
@@ -28,11 +33,11 @@ Instead of running inside Android/Termux/PRoot, this boots **bare-metal Linux di
 3. **Bare-Metal PID 1 (`init_boot_a`)**: Custom LZ4-Legacy (`0x184c2102`) ramdisk with static ARM64 BusyBox at `/omarchy/bin/busybox` (avoiding `vendor_boot`'s `/bin -> /system/bin` symlink collision). On boot, PID 1:
    - Feeds `/dev/watchdog0` so the SoC stays up indefinitely.
    - Switches MediaTek MTU3 USB-C to peripheral role and binds a composite **CDC-NCM Ethernet (`172.16.42.1/24`) + CDC-ACM Serial** gadget with a root shell on TCP `4444` and `/dev/ttyACM0`.
-   - Waits 40 s for early SoC/PMIC/clock probes to settle, then loads all 221 first-stage vendor modules in topological `modules.dep` order (`mediatek-drm`, dual panel drivers, UFS, chargers, keys) and disables `MTK_DRM_OPT_ESD_CHECK_RECOVERY` / `MTK_DRM_OPT_ESD_CHECK_SWITCH` in `/sys/kernel/debug/mtkfb`.
-4. **Userspace (Arch Linux ARM + Omarchy 4.0)**:
-   - Runs natively in a `chroot` (`/mnt/arch`) directly on `/dev/dri/card0` with **zero Android processes**.
-   - Loads both Goodix touchscreen drivers (`goodix_brl_u_mmi.ko`, `goodix_gt96x_u_mmi.ko`) read-only from `vendor_dlkm_a`, populates `/run/udev/data/c13:*` for `libinput`, and runs Sway 1.12 with `LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman`.
-   - Runs `omarchy-flipd` to monitor `GPIO4` and `GPIO30` and hand off `CRTC 0` (`DSI-1`) ↔ `CRTC 3` (`DSI-2`) cleanly on every physical fold/unfold.
+   - Waits 40 s for early SoC/PMIC/clock probes to settle, loads all 221 first-stage vendor modules in topological `modules.dep` order (`mediatek-drm`, dual panel drivers, UFS, chargers, keys), disables `MTK_DRM_OPT_ESD_CHECK_RECOVERY` / `MTK_DRM_OPT_ESD_CHECK_SWITCH` in `/sys/kernel/debug/mtkfb`, mounts the persistent 214 GiB `ext4` `userdata` partition onto `/mnt/arch`, and hands off automatically to `/usr/local/bin/omarchy-boot`.
+4. **Standalone Persistent Userspace (Arch Linux ARM + Omarchy 4.0 Runner)**:
+   - Runs natively from persistent UFS storage (`/mnt/arch`, ~207 GiB free) directly on `/dev/dri/card0` with **zero Android processes** and **no host PC required at boot**.
+   - Loads both Goodix touchscreen drivers (`goodix_brl_u_mmi.ko`, `goodix_gt96x_u_mmi.ko`) from `/opt/razr-vendor/modules`, populates `/run/udev/data/c13:*` for `libinput`, starts OpenSSH (`sshd` on port 22), and launches Sway 1.12 with `LIBSEAT_BACKEND=noop WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman`.
+   - Runs `omarchy-flipd` to monitor `GPIO4` and `GPIO30` and hand off `CRTC 0` (`DSI-1`, inner `btop` + terminal) ↔ `CRTC 3` (`DSI-2`, live `omarchy-runner watch` dashboard) cleanly on every physical fold/unfold.
    - Includes all 24 official [basecamp/omarchy](https://github.com/basecamp/omarchy) themes (`tokyo-night`, `catppuccin`, `hackerman`, `last-horizon`, `retro-82`, `lumon`, `gruvbox`, `rose-pine`, `kanagawa`, `nord`, etc.) with live theme cycling via Volume Up / Volume Down or tapping the Waybar theme pill.
 
 ## Key Bring-Up Discoveries (`MT6878` / `aito`)
@@ -70,19 +75,30 @@ fastboot flash init_boot_a out/omarchy-init_boot.img
 fastboot reboot
 ```
 
-After ~15 seconds, a USB-C CDC-NCM Ethernet interface appears on the host (and after ~50 seconds, all 221 modules and `/dev/dri/card0` are ready):
+After ~15 seconds, a USB-C CDC-NCM Ethernet interface appears on the host, and after ~50 seconds the Razr cold-boots standalone into persistent Arch + Omarchy 4.0, OpenSSH, and live dual-OLED Sway:
 
 ```bash
 sudo nmcli dev set <usb-iface> managed no
 sudo ip addr replace 172.16.42.2/24 dev <usb-iface>
 sudo ip link set <usb-iface> up
-# Root shell on the bare-metal Razr:
+
+# SSH straight into the bare-metal Razr runner box:
+ssh root@172.16.42.1
+
+# Offload an async job & watch it live on the 3.6" cover OLED:
+ssh root@172.16.42.1 'omarchy-runner submit "python3 -c \"import math; print(sum(math.isqrt(i) for i in range(2_000_000)))\""'
+ssh root@172.16.42.1 'omarchy-runner list'
+ssh root@172.16.42.1 'omarchy-runner logs 1'
+
+# Emergency PID 1 recovery shell (always available even before UFS mounts):
 nc 172.16.42.1 4444
 ```
 
 ## Repo Layout
 
-- [initramfs/init](initramfs/init) — Bare-metal PID 1 init (watchdog keeper, USB-C NCM/ACM gadget, 40 s deferred-probe settle, topological module loader, ESD check disable)
+- [initramfs/init](initramfs/init) — Bare-metal PID 1 init (watchdog keeper, USB-C NCM/ACM gadget, 40 s deferred-probe settle, topological module loader, ESD check disable, persistent UFS auto-mount & boot handoff)
+- [scripts/omarchy-boot](scripts/omarchy-boot) — Standalone UFS boot entrypoint (Goodix touchscreens, `libinput` udev tags, OpenSSH, `omarchy-pq-bypass`, dual-OLED Sway 1.12, `omarchy-flipd`)
+- [scripts/omarchy-runner](scripts/omarchy-runner) — ARM64 job runner CLI (`submit` / `run` / `list` / `logs`) + live 3.6" cover-OLED status dashboard (`watch`)
 - [scripts/omarchy-pq-bypass](scripts/omarchy-pq-bypass) — `DRM_IOCTL_MTK_PQ_PROXY` helper bypassing `TDSHP1` and cover PQ engines on `CRTC 3`
 - [scripts/omarchy-flipd](scripts/omarchy-flipd) — Automatic Hall-sensor (`GPIO4` + `GPIO30`) dual-OLED Sway flip-switching daemon
 - [scripts/omarchy-theme](scripts/omarchy-theme) — Live 24-theme Omarchy 4.0 switcher (`--next` / `--prev` / `<theme>`)
