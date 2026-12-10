@@ -113,10 +113,29 @@ def switch_to_inner():
 
 def sleep_displays():
     t0 = time.monotonic()
+    # Keep active CRTC alive (prevents MediaTek 1e802000.iommu runtime-suspend -ENOMEM),
+    # kill both OLED backlights to true pitch-black 0 and disable touch input while asleep!
     set_bl(BL_INNER, 0)
     set_bl(BL_COVER, 0)
-    swaymsg("output DSI-1 disable; output DSI-2 disable")
-    log(f"-> SLEEP (both OLEDs off) in {time.monotonic()-t0:.2f}s")
+    swaymsg("input type:touch events disabled")
+    log(f"-> SLEEP (OLED backlights 0 + touch disabled) in {time.monotonic()-t0:.2f}s")
+
+def wake_displays(state):
+    t0 = time.monotonic()
+    swaymsg("input type:touch events enabled")
+    if state == "open":
+        if not output_is_active("DSI-1"):
+            switch_to_inner()
+        else:
+            set_bl(BL_INNER, 12000)
+            log(f"-> WAKE OPEN (instant) in {time.monotonic()-t0:.2f}s")
+    else:
+        if not output_is_active("DSI-2"):
+            switch_to_cover()
+        else:
+            pq_bypass()
+            set_bl(BL_COVER, 12000)
+            log(f"-> WAKE CLOSED (instant) in {time.monotonic()-t0:.2f}s")
 
 def powermenu_running():
     return subprocess.run(["pgrep", "-f", "/usr/local/bin/omarchy-powermenu"],
@@ -169,10 +188,7 @@ def start_power_button_thread(ctx, lock):
                                 with lock:
                                     if ctx["asleep"]:
                                         ctx["asleep"] = False
-                                        if ctx["state"] == "open":
-                                            switch_to_inner()
-                                        else:
-                                            switch_to_cover()
+                                        wake_displays(ctx["state"])
                                     open_powermenu()
                         if not rlist:
                             continue
@@ -195,10 +211,7 @@ def start_power_button_thread(ctx, lock):
                                             log("-> POWER MENU dismissed via short press")
                                         elif ctx["asleep"]:
                                             ctx["asleep"] = False
-                                            if ctx["state"] == "open":
-                                                switch_to_inner()
-                                            else:
-                                                switch_to_cover()
+                                            wake_displays(ctx["state"])
                                         else:
                                             ctx["asleep"] = True
                                             sleep_displays()
@@ -246,7 +259,9 @@ def main():
             if cur_state is None or pending_count >= 2:
                 with lock:
                     ctx["state"] = cur
-                    ctx["asleep"] = False
+                    if ctx["asleep"]:
+                        ctx["asleep"] = False
+                        swaymsg("input type:touch events enabled")
                     pending = None
                     pending_count = 0
                     if cur == "closed":
