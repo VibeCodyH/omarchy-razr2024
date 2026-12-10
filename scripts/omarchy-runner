@@ -505,7 +505,7 @@ def watch_dashboard():
         except Exception:
             old_tty = None
 
-    sys.stdout.write("\033[?1049h\033[?25l\033]11;#000000\007")
+    sys.stdout.write("\033[?1049h\033[?25l")
     sys.stdout.flush()
     try:
         while True:
@@ -709,7 +709,7 @@ def watch_dashboard():
                 out.extend([""] * gap_lines)
                 out.extend(logo_block)
 
-            sys.stdout.write("\033]11;#000000\007" + "\n".join(out))
+            sys.stdout.write("\n".join(out))
             sys.stdout.flush()
             tick += 1
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, subprocess, tomllib
+import os, subprocess, sys, tomllib
 from pathlib import Path
 
 THEMES_DIR = Path("/opt/omarchy/themes")
@@ -8,62 +8,206 @@ STATE_FILE = STATE_DIR / "current-theme"
 TPL_DIR = Path("/opt/omarchy/default/themed")
 
 PREFERRED_ORDER = [
-    "tokyo-night", "catppuccin", "hackerman", "retro-82", "lumon",
+    # Flagship Omarchy Community Themes (with 4K wallpapers & custom palettes)
+    "aetheria", "amberbyte", "abyssal-cartographer", "apollo-after-dark",
+    "abstract-black", "apexer", "omatrix", "amstrad-cpc464",
+    # Official Omarchy 4.0 built-in themes
+    "hackerman", "retro-82", "tokyo-night", "catppuccin", "lumon",
     "gruvbox", "rose-pine", "starship", "kanagawa", "nord",
     "everforest", "matte-black", "ethereal", "vantablack",
     "anduril-bluechip", "last-horizon", "miasma", "ristretto",
     "solitude", "jade-horse", "lupine", "catppuccin-latte",
-    "flexoki-light", "white"
+    "flexoki-light", "white",
 ]
 
+OLED_BLACK_THEMES = {"abstract-black", "omatrix", "vantablack", "matte-black", "hackerman"}
+
+
+def is_valid_theme(d: Path) -> bool:
+    return d.is_dir() and ((d / "colors.toml").exists() or (d / "alacritty.toml").exists())
+
+
 def list_themes():
-    avail = {p.name for p in THEMES_DIR.iterdir() if p.is_dir() and (p / "colors.toml").exists()}
+    avail = {p.name for p in THEMES_DIR.iterdir() if is_valid_theme(p)}
     ordered = [t for t in PREFERRED_ORDER if t in avail]
     for t in sorted(avail):
         if t not in ordered:
             ordered.append(t)
     return ordered
 
-def sh(h): return h.strip().lstrip("#")
+
+def norm_hex(h, default="#1a1b26"):
+    if not h or not isinstance(h, str):
+        return default
+    h = h.strip()
+    if h.startswith("0x"):
+        h = "#" + h[2:]
+    if not h.startswith("#"):
+        h = "#" + h
+    return h if len(h) == 7 else default
+
+
+def sh(h):
+    return norm_hex(h).lstrip("#")
+
+
+def find_wallpaper(theme_dir: Path):
+    bg_dir = theme_dir / "backgrounds"
+    if not bg_dir.is_dir():
+        return None
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    files = sorted(p for p in bg_dir.iterdir() if p.is_file() and p.suffix.lower() in exts)
+    return files[0] if files else None
+
+
+def load_palette(theme_dir: Path):
+    c = {}
+    if (theme_dir / "colors.toml").exists():
+        with open(theme_dir / "colors.toml", "rb") as f:
+            raw = tomllib.load(f)
+        # Support both Omarchy 4.0 named keys AND color0..color15 community format
+        bg = norm_hex(raw.get("background"), "#0e0e14")
+        fg = norm_hex(raw.get("foreground"), "#e0e6f0")
+        c0 = norm_hex(raw.get("darker_background") or raw.get("color0"), bg)
+        c1 = norm_hex(raw.get("red") or raw.get("color1"), "#f7768e")
+        c2 = norm_hex(raw.get("green") or raw.get("color2"), "#9ece6a")
+        c3 = norm_hex(raw.get("yellow") or raw.get("color3"), "#e0af68")
+        c4 = norm_hex(raw.get("blue") or raw.get("color4") or raw.get("accent"), "#7aa2f7")
+        c5 = norm_hex(raw.get("magenta") or raw.get("color5"), "#bb9af7")
+        c6 = norm_hex(raw.get("cyan") or raw.get("color6"), "#7dcfff")
+        c7 = norm_hex(raw.get("foreground") or raw.get("color7"), fg)
+        c8 = norm_hex(raw.get("muted") or raw.get("color8"), "#565f89")
+        c9 = norm_hex(raw.get("bright_red") or raw.get("color9"), c1)
+        c10 = norm_hex(raw.get("bright_green") or raw.get("color10"), c2)
+        c11 = norm_hex(raw.get("bright_yellow") or raw.get("color11"), c3)
+        c12 = norm_hex(raw.get("bright_blue") or raw.get("color12"), c4)
+        c13 = norm_hex(raw.get("bright_magenta") or raw.get("color13"), c5)
+        c14 = norm_hex(raw.get("bright_cyan") or raw.get("color14"), c6)
+        c15 = norm_hex(raw.get("bright_foreground") or raw.get("color15"), fg)
+        c = {
+            "bg": bg,
+            "dark_bg": norm_hex(raw.get("dark_background"), c0),
+            "darker_bg": c0,
+            "light_bg": norm_hex(raw.get("lighter_background") or raw.get("selection_background") or raw.get("selection"), c8),
+            "fg": fg,
+            "bright_fg": c15,
+            "dark_fg": norm_hex(raw.get("dark_foreground"), c8),
+            "accent": norm_hex(raw.get("accent") or raw.get("cursor"), c4),
+            "muted": c8,
+            "sel": norm_hex(raw.get("selection_background") or raw.get("selection"), c8),
+            "orange": norm_hex(raw.get("orange"), c3),
+            "ansi": [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15],
+        }
+    elif (theme_dir / "alacritty.toml").exists():
+        with open(theme_dir / "alacritty.toml", "rb") as f:
+            raw = tomllib.load(f)
+        cols = raw.get("colors", {})
+        prim = cols.get("primary", {})
+        norm = cols.get("normal", {})
+        brt = cols.get("bright", {})
+        sel = cols.get("selection", {})
+        bg = norm_hex(prim.get("background"), "#141010")
+        fg = norm_hex(prim.get("foreground"), "#f0e8e8")
+        c0 = norm_hex(norm.get("black"), bg)
+        c1 = norm_hex(norm.get("red"), "#c85c5c")
+        c2 = norm_hex(norm.get("green"), "#9ece6a")
+        c3 = norm_hex(norm.get("yellow"), "#e0af68")
+        c4 = norm_hex(norm.get("blue"), "#7aa2f7")
+        c5 = norm_hex(norm.get("magenta"), "#bb9af7")
+        c6 = norm_hex(norm.get("cyan"), "#7dcfff")
+        c7 = norm_hex(norm.get("white"), fg)
+        c8 = norm_hex(brt.get("black"), "#565f89")
+        c9 = norm_hex(brt.get("red"), c1)
+        c10 = norm_hex(brt.get("green"), c2)
+        c11 = norm_hex(brt.get("yellow"), c3)
+        c12 = norm_hex(brt.get("blue"), c4)
+        c13 = norm_hex(brt.get("magenta"), c5)
+        c14 = norm_hex(brt.get("cyan"), c6)
+        c15 = norm_hex(brt.get("white"), fg)
+        c = {
+            "bg": bg,
+            "dark_bg": c0,
+            "darker_bg": c0,
+            "light_bg": norm_hex(sel.get("background"), c8),
+            "fg": fg,
+            "bright_fg": c15,
+            "dark_fg": norm_hex(prim.get("dim_foreground"), c8),
+            "accent": c6 if c6 != fg else c3,
+            "muted": c8,
+            "sel": norm_hex(sel.get("background"), c8),
+            "orange": c3,
+            "ansi": [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15],
+        }
+    return c
+
+
+def push_live_osc(p, term_bg, alpha_pct):
+    """Push live OSC 4/10/11/12 palette + opacity to every open foot terminal immediately!"""
+    seqs = []
+    for idx, hx in enumerate(p["ansi"]):
+        seqs.append(f"\033]4;{idx};{hx}\007")
+    seqs.append(f"\033]10;{p['fg']}\007")
+    seqs.append(f"\033]11;[{alpha_pct}]{term_bg}\007")
+    seqs.append(f"\033]12;{p['accent']}\007")
+    payload = "".join(seqs).encode("ascii")
+
+    pts_dir = Path("/dev/pts")
+    if pts_dir.is_dir():
+        for dev in sorted(pts_dir.iterdir()):
+            if not dev.name.isdigit():
+                continue
+            try:
+                fd = os.open(str(dev), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+
 
 def apply_theme(name, reload_live=True):
     theme_dir = THEMES_DIR / name
-    with open(theme_dir / "colors.toml", "rb") as f:
-        c = tomllib.load(f)
+    p = load_palette(theme_dir)
+    wp = find_wallpaper(theme_dir)
 
-    bg = c.get("background", "#1a1b26")
-    dark_bg = c.get("dark_background", bg)
-    darker_bg = c.get("darker_background", dark_bg)
-    light_bg = c.get("lighter_background", bg)
-    fg = c.get("foreground", "#c0caf5")
-    bright_fg = c.get("bright_foreground", fg)
-    dark_fg = c.get("dark_foreground", fg)
-    accent = c.get("accent", "#7aa2f7")
-    muted = c.get("muted", "#414868")
-    sel = c.get("selection", light_bg)
-    red = c.get("red", "#f7768e")
-    green = c.get("green", "#9ece6a")
-    yellow = c.get("yellow", "#e0af68")
-    blue = c.get("blue", accent)
-    magenta = c.get("magenta", "#ad8ee6")
-    cyan = c.get("cyan", "#449dab")
-    b_red = c.get("bright_red", red)
-    b_green = c.get("bright_green", green)
-    b_yellow = c.get("bright_yellow", yellow)
-    b_blue = c.get("bright_blue", blue)
-    b_magenta = c.get("bright_magenta", magenta)
-    b_cyan = c.get("bright_cyan", cyan)
+    bg = p["bg"]
+    dark_bg = p["dark_bg"]
+    darker_bg = p["darker_bg"]
+    light_bg = p["light_bg"]
+    fg = p["fg"]
+    bright_fg = p["bright_fg"]
+    dark_fg = p["dark_fg"]
+    accent = p["accent"]
+    muted = p["muted"]
+    sel = p["sel"]
+    ansi = p["ansi"]
+
+    # Pure OLED black for OLED themes; sleek translucent glass over 4K wallpaper for visual themes!
+    if name in OLED_BLACK_THEMES:
+        term_bg = "#000000"
+        bar_bg = "#000000"
+        alpha_f = 0.84 if wp else 1.0
+    elif wp is not None:
+        term_bg = darker_bg
+        bar_bg = darker_bg
+        alpha_f = 0.78
+    else:
+        term_bg = "#000000"
+        bar_bg = "#000000"
+        alpha_f = 1.0
+    alpha_pct = int(round(alpha_f * 100))
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(name + "\n")
 
-    oled_bg = "#000000"
-    Path("/root/.config/sway/theme.conf").write_text(f"""# Omarchy theme: {name} (pure OLED black)
-output * bg {oled_bg} solid_color
-client.focused          {accent} {oled_bg} {bright_fg} {accent} {accent}
-client.focused_inactive {muted} {oled_bg} {fg} {muted} {muted}
-client.unfocused        {muted} {oled_bg} {dark_fg} {muted} {muted}
-client.urgent           {red} {oled_bg} {bright_fg} {red} {red}
+    bg_directive = f'output * bg "{wp}" fill' if wp else f"output * bg {term_bg} solid_color"
+    Path("/root/.config/sway/theme.conf").write_text(f"""# Omarchy theme: {name}
+{bg_directive}
+client.focused          {accent} {term_bg} {bright_fg} {accent} {accent}
+client.focused_inactive {muted} {term_bg} {fg} {muted} {muted}
+client.unfocused        {muted} {term_bg} {dark_fg} {muted} {muted}
+client.urgent           {ansi[1]} {term_bg} {bright_fg} {ansi[1]} {ansi[1]}
 """)
 
     Path("/root/.config/foot/foot.ini").write_text(f"""[main]
@@ -75,28 +219,28 @@ term=xterm-256color
 style=block
 
 [colors-dark]
-alpha=1.0
-cursor=000000 {sh(bright_fg)}
-background=000000
+alpha={alpha_f:.2f}
+cursor={sh(term_bg)} {sh(accent)}
+background={sh(term_bg)}
 foreground={sh(fg)}
 selection-foreground={sh(bright_fg)}
 selection-background={sh(sel)}
-regular0=000000
-regular1={sh(red)}
-regular2={sh(green)}
-regular3={sh(yellow)}
-regular4={sh(blue)}
-regular5={sh(magenta)}
-regular6={sh(cyan)}
-regular7={sh(fg)}
-bright0={sh(muted)}
-bright1={sh(b_red)}
-bright2={sh(b_green)}
-bright3={sh(b_yellow)}
-bright4={sh(b_blue)}
-bright5={sh(b_magenta)}
-bright6={sh(b_cyan)}
-bright7={sh(bright_fg)}
+regular0={sh(ansi[0])}
+regular1={sh(ansi[1])}
+regular2={sh(ansi[2])}
+regular3={sh(ansi[3])}
+regular4={sh(ansi[4])}
+regular5={sh(ansi[5])}
+regular6={sh(ansi[6])}
+regular7={sh(ansi[7])}
+bright0={sh(ansi[8])}
+bright1={sh(ansi[9])}
+bright2={sh(ansi[10])}
+bright3={sh(ansi[11])}
+bright4={sh(ansi[12])}
+bright5={sh(ansi[13])}
+bright6={sh(ansi[14])}
+bright7={sh(ansi[15])}
 """)
 
     Path("/root/.config/waybar/style.css").write_text(f"""* {{
@@ -108,13 +252,13 @@ bright7={sh(bright_fg)}
   min-height: 0;
 }}
 window#waybar {{
-  background-color: #000000;
+  background-color: {bar_bg};
   color: {fg};
   border-bottom: 2px solid {accent};
 }}
 #custom-omarchy {{
   background-color: {accent};
-  color: #000000;
+  color: {bar_bg};
   padding: 0 18px;
   font-weight: 800;
 }}
@@ -140,29 +284,34 @@ window#waybar {{
 }}
 """)
 
-    btop_tpl = TPL_DIR / "btop.theme.tpl"
-    if btop_tpl.exists():
-        txt = btop_tpl.read_text()
-        for k, v in {
-            "{{ background }}": bg, "{{ dark_background }}": dark_bg,
-            "{{ darker_background }}": darker_bg, "{{ lighter_background }}": light_bg,
-            "{{ foreground }}": fg, "{{ bright_foreground }}": bright_fg,
-            "{{ dark_foreground }}": dark_fg, "{{ light_foreground }}": c.get("light_foreground", fg),
-            "{{ accent }}": accent, "{{ selection }}": sel, "{{ muted }}": muted,
-            "{{ red }}": red, "{{ green }}": green, "{{ yellow }}": yellow,
-            "{{ orange }}": c.get("orange", yellow), "{{ blue }}": blue,
-            "{{ magenta }}": magenta, "{{ cyan }}": cyan,
-            "{{ bright_red }}": b_red, "{{ bright_green }}": b_green,
-            "{{ bright_yellow }}": b_yellow, "{{ bright_blue }}": b_blue,
-            "{{ bright_magenta }}": b_magenta, "{{ bright_cyan }}": b_cyan,
-        }.items():
-            txt = txt.replace(k, v)
-        Path("/root/.config/btop/themes/current.theme").write_text(txt)
+    # Prefer theme's own btop.theme if provided, else render from Omarchy template
+    custom_btop = theme_dir / "btop.theme"
+    if custom_btop.exists():
+        Path("/root/.config/btop/themes/current.theme").write_text(custom_btop.read_text())
+    else:
+        btop_tpl = TPL_DIR / "btop.theme.tpl"
+        if btop_tpl.exists():
+            txt = btop_tpl.read_text()
+            for k, v in {
+                "{{ background }}": bg, "{{ dark_background }}": dark_bg,
+                "{{ darker_background }}": darker_bg, "{{ lighter_background }}": light_bg,
+                "{{ foreground }}": fg, "{{ bright_foreground }}": bright_fg,
+                "{{ dark_foreground }}": dark_fg, "{{ light_foreground }}": fg,
+                "{{ accent }}": accent, "{{ selection }}": sel, "{{ muted }}": muted,
+                "{{ red }}": ansi[1], "{{ green }}": ansi[2], "{{ yellow }}": ansi[3],
+                "{{ orange }}": p["orange"], "{{ blue }}": ansi[4],
+                "{{ magenta }}": ansi[5], "{{ cyan }}": ansi[6],
+                "{{ bright_red }}": ansi[9], "{{ bright_green }}": ansi[10],
+                "{{ bright_yellow }}": ansi[11], "{{ bright_blue }}": ansi[12],
+                "{{ bright_magenta }}": ansi[13], "{{ bright_cyan }}": ansi[14],
+            }.items():
+                txt = txt.replace(k, v)
+            Path("/root/.config/btop/themes/current.theme").write_text(txt)
 
     Path("/root/.config/btop/btop.conf").write_text("""color_theme = "/root/.config/btop/themes/current.theme"
-theme_background = true
+theme_background = false
 truecolor = true
-rounded_corners = false
+rounded_corners = true
 shown_boxes = "cpu mem proc"
 update_ms = 1200
 proc_tree = false
@@ -193,29 +342,60 @@ vim_keys = true
 """)
 
     if reload_live:
+        # 1) Live-reskin EVERY running foot terminal (palette + glass opacity!)
+        push_live_osc(p, term_bg, alpha_pct)
+        # 2) Live-reload btop theme
+        subprocess.run(["pkill", "-USR2", "btop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # 3) Live-reload Sway (wallpaper + borders + Waybar)
         env = os.environ.copy()
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
         env["XDG_RUNTIME_DIR"] = "/run/user/0"
-        socks = sorted(Path("/run/user/0").glob("sway-ipc.*.sock"), key=lambda p: p.stat().st_mtime, reverse=True)
+        socks = sorted(Path("/run/user/0").glob("sway-ipc.*.sock"), key=lambda x: x.stat().st_mtime, reverse=True)
         if socks:
             env["SWAYSOCK"] = str(socks[0])
             env["WAYLAND_DISPLAY"] = "wayland-1"
             subprocess.run(["/usr/local/bin/omarchy-pq-bypass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["swaymsg", "reload"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    print(f"Applied Omarchy theme: {name}")
+    print(f"Applied Omarchy theme: {name} (wallpaper={'yes' if wp else 'oled-black'}, alpha={alpha_pct}%)")
+
+
+def install_theme(url: str):
+    slug = url.rstrip("/").split("/")[-1].removesuffix(".git")
+    slug = slug.removeprefix("omarchy-").removesuffix("-theme")
+    dest = THEMES_DIR / slug
+    if dest.exists():
+        subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], check=True)
+    else:
+        subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
+    if not is_valid_theme(dest):
+        raise SystemExit(f"Installed {slug}, but no colors.toml or alacritty.toml found!")
+    apply_theme(slug, reload_live=True)
+
 
 if __name__ == "__main__":
     themes = list_themes()
     arg = sys.argv[1] if len(sys.argv) > 1 else "--current"
-    if arg == "--list": print("\n".join(themes))
-    elif arg == "--current": print(STATE_FILE.read_text().strip() if STATE_FILE.exists() else "tokyo-night")
+    if arg == "--list":
+        print("\n".join(themes))
+    elif arg == "--current":
+        print(STATE_FILE.read_text().strip() if STATE_FILE.exists() else themes[0])
     elif arg == "--next":
         cur = STATE_FILE.read_text().strip() if STATE_FILE.exists() else themes[0]
-        apply_theme(themes[(themes.index(cur)+1)%len(themes)], reload_live=True)
+        idx = themes.index(cur) if cur in themes else -1
+        apply_theme(themes[(idx + 1) % len(themes)], reload_live=True)
     elif arg == "--prev":
         cur = STATE_FILE.read_text().strip() if STATE_FILE.exists() else themes[0]
-        apply_theme(themes[(themes.index(cur)-1)%len(themes)], reload_live=True)
-    elif arg == "--init": apply_theme(sys.argv[2] if len(sys.argv)>2 else "tokyo-night", reload_live=False)
-    else: apply_theme(arg, reload_live=True)
+        idx = themes.index(cur) if cur in themes else 0
+        apply_theme(themes[(idx - 1) % len(themes)], reload_live=True)
+    elif arg == "--init":
+        t = sys.argv[2] if len(sys.argv) > 2 else themes[0]
+        apply_theme(t if t in themes else themes[0], reload_live=False)
+    elif arg == "install" and len(sys.argv) > 2:
+        install_theme(sys.argv[2])
+    elif arg in themes:
+        apply_theme(arg, reload_live=True)
+    else:
+        print(f"Unknown theme '{arg}'. Use --list, --next, --prev, or: omarchy-theme install <github-url>")
+        sys.exit(1)
