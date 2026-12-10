@@ -51,6 +51,16 @@ def sh(h):
     return norm_hex(h).lstrip("#")
 
 
+def hex_luma(h):
+    s = sh(h)
+    r, g, b = int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_fg(bg_hex):
+    return "#111116" if hex_luma(bg_hex) > 0.52 else "#f2f5fa"
+
+
 def find_wallpaper(theme_dir: Path):
     bg_dir = theme_dir / "backgrounds"
     if not bg_dir.is_dir():
@@ -183,19 +193,56 @@ def apply_theme(name, reload_live=True):
     sel = p["sel"]
     ansi = p["ansi"]
 
-    # Pure OLED black for OLED themes; sleek translucent glass over 4K wallpaper for visual themes!
-    if name in OLED_BLACK_THEMES:
+    is_light = hex_luma(bg) > 0.52
+
+    # Pure OLED black for dark OLED themes; authentic light canvas for light themes;
+    # sleek translucent glass over 4K wallpaper for atmospheric visual themes!
+    if is_light:
+        term_bg = bg
+        bar_bg = light_bg if hex_luma(light_bg) > 0.52 else bg
+        alpha_f = 0.88 if wp else 1.0
+        # Ensure high-contrast dark ink on light canvas
+        if hex_luma(fg) > 0.45:
+            fg = "#161820"
+        if hex_luma(bright_fg) > 0.45:
+            bright_fg = "#0a0c10"
+        if hex_luma(ansi[7]) > 0.45:
+            ansi[7] = fg
+        if hex_luma(ansi[15]) > 0.45:
+            ansi[15] = bright_fg
+        pill_bg = darker_bg if hex_luma(darker_bg) < 0.88 else "#e2e5ec"
+    elif name in OLED_BLACK_THEMES:
         term_bg = "#000000"
         bar_bg = "#000000"
         alpha_f = 0.84 if wp else 1.0
+        pill_bg = "#14161e"
     elif wp is not None:
         term_bg = darker_bg
         bar_bg = darker_bg
         alpha_f = 0.78
+        pill_bg = light_bg if hex_luma(light_bg) < 0.42 else "#1a1d28"
     else:
         term_bg = "#000000"
         bar_bg = "#000000"
         alpha_f = 1.0
+        pill_bg = light_bg if hex_luma(light_bg) < 0.42 else "#1a1d28"
+
+    # Contrast guard for dark themes so text is never near-black on black
+    if not is_light:
+        if hex_luma(fg) < 0.35:
+            fg = "#dce4f2"
+        if hex_luma(bright_fg) < 0.45:
+            bright_fg = "#f4f7ff"
+        if hex_luma(ansi[7]) < 0.35:
+            ansi[7] = fg
+        if hex_luma(ansi[15]) < 0.45:
+            ansi[15] = bright_fg
+
+    p["fg"] = fg
+    p["bright_fg"] = bright_fg
+    pill_fg = accent if abs(hex_luma(accent) - hex_luma(pill_bg)) > 0.25 else contrast_fg(pill_bg)
+    omarchy_fg = contrast_fg(accent)
+    ws_foc_fg = contrast_fg(pill_bg)
     alpha_pct = int(round(alpha_f * 100))
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -258,7 +305,7 @@ window#waybar {{
 }}
 #custom-omarchy {{
   background-color: {accent};
-  color: {bar_bg};
+  color: {omarchy_fg};
   padding: 0 18px;
   font-weight: 800;
 }}
@@ -268,13 +315,13 @@ window#waybar {{
   background-color: transparent;
 }}
 #workspaces button.focused {{
-  color: {bright_fg};
-  background-color: {light_bg};
+  color: {ws_foc_fg};
+  background-color: {pill_bg};
   border-bottom: 2px solid {accent};
 }}
 #custom-theme {{
-  color: {accent};
-  background-color: {light_bg};
+  color: {pill_fg};
+  background-color: {pill_bg};
   padding: 0 16px;
   margin: 5px 4px;
 }}
