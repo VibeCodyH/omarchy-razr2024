@@ -227,6 +227,8 @@ BIG_DIGITS = {
     "8": [" ████ ", "██  ██", " ████ ", "██  ██", " ████ "],
     "9": [" ████ ", "██  ██", " █████", "    ██", " ████ "],
     ":": ["      ", "  ██  ", "      ", "  ██  ", "      "],
+    "-": ["      ", "      ", " ████ ", "      ", "      "],
+    "°": [" ██ ", " ██ ", "    ", "    ", "    "],
     " ": ["   ", "   ", "   ", "   ", "   "],
 }
 
@@ -237,7 +239,95 @@ def render_big_clock(text):
         g = BIG_DIGITS.get(ch, BIG_DIGITS[" "])
         for i in range(5):
             rows[i] += g[i] + " "
-    return [r.rstrip() for r in rows]
+    return [r[:-1] if r else r for r in rows]
+
+
+def weather_art(desc, tick, hour):
+    """Return 5 lines (each exactly 15 visible cols) of 24-bit TrueColor weather art."""
+    d = desc.lower()
+    Y = "\033[38;2;255;210;63m"   # golden sun
+    O = "\033[38;2;255;155;40m"   # warm orange rays
+    W = "\033[38;2;225;235;250m"  # bright cloud
+    G = "\033[38;2;140;155;180m"  # shaded cloud
+    D = "\033[38;2;95;110;135m"   # storm cloud
+    B = "\033[38;2;90;185;255m"   # rain blue
+    C = "\033[38;2;165;240;255m"  # snow cyan
+    R = "\033[0m"
+    p = tick % 2
+
+    if any(k in d for k in ("thunder", "storm")):
+        bolt = f"{Y}  ⚡  ⚡  {R}" if p == 0 else f"{O}   ⚡  ⚡ {R}"
+        return [
+            f"   {D}▄▄████▄▄{R}    ",
+            f" {D}▄██████████▄{R}  ",
+            f" {G}▀██████████▀{R}  ",
+            f"   {bolt}    ",
+            f"  {B}╱  ╱  ╱  ╱{R}   ",
+        ]
+    if any(k in d for k in ("snow", "sleet", "blizzard", "ice")):
+        s1 = f"{C} *  ❄  *  ❄ {R}" if p == 0 else f"{C}  ❄  *  ❄  *{R}"
+        s2 = f"{C}  ❄  *  ❄  *{R}" if p == 0 else f"{C} *  ❄  *  ❄ {R}"
+        return [
+            f"   {W}▄▄████▄▄{R}    ",
+            f" {W}▄██████████▄{R}  ",
+            f" {G}▀██████████▀{R}  ",
+            f"  {s1} ",
+            f"  {s2} ",
+        ]
+    if any(k in d for k in ("rain", "drizzle", "shower")):
+        r1 = f"{B} ╱  ╱  ╱  ╱ {R}" if p == 0 else f"{B}  ╱  ╱  ╱  ╱{R}"
+        r2 = f"{B}  ╱  ╱  ╱  ╱{R}" if p == 0 else f"{B} ╱  ╱  ╱  ╱ {R}"
+        return [
+            f"   {G}▄▄████▄▄{R}    ",
+            f" {G}▄██████████▄{R}  ",
+            f" {D}▀██████████▀{R}  ",
+            f"  {r1} ",
+            f"  {r2} ",
+        ]
+    if any(k in d for k in ("fog", "mist", "haze")):
+        return [
+            f"   {G}▄▄████▄▄{R}    ",
+            f" {W}▄██████████▄{R}  ",
+            f"  {G}━━━━━━━━━━━{R}  ",
+            f"   {D}━━━━━━━━━{R}   ",
+            f"  {G}━━━━━━━━━━━{R}  ",
+        ]
+    if any(k in d for k in ("partly", "scattered")):
+        ray = Y if p == 0 else O
+        return [
+            f" {ray}╲ │ ╱{R}         ",
+            f"{ray}─{Y}█████{W}▄▄▄▄{R}     ",
+            f" {ray}╱{W}▄█████████▄{R}  ",
+            f"  {G}▀██████████▀{R} ",
+            f"    {G}▀▀▀▀▀▀▀▀{R}   ",
+        ]
+    if any(k in d for k in ("cloud", "overcast")):
+        return [
+            f"     {W}▄▄▄▄▄{R}     ",
+            f"  {W}▄▄███████▄▄{R}  ",
+            f" {W}█████████████{R} ",
+            f" {G}▀███████████▀{R} ",
+            f"   {G}▀▀▀▀▀▀▀▀▀{R}   ",
+        ]
+    # Clear / Sunny (show crescent moon + twinkling stars at night!)
+    if hour < 6 or hour >= 20:
+        st1 = f"{Y}✦{R}" if p == 0 else f"{W}·{R}"
+        st2 = f"{W}·{R}" if p == 0 else f"{Y}✦{R}"
+        return [
+            f"  {st1}   {Y}▄▄██▀{R}  {st2} ",
+            f"     {Y}████▀{R}     ",
+            f"    {Y}█████{R}    {st1} ",
+            f"  {st2}  {Y}████▄{R}     ",
+            f"      {Y}▀▀██▄{R}    ",
+        ]
+    ray = O if p == 0 else Y
+    return [
+        f"    {ray}╲  │  ╱{R}    ",
+        f"   {Y} ▄█████▄ {R}   ",
+        f" {ray}──{Y}█████████{ray}──{R} ",
+        f"   {Y} ▀█████▀ {R}   ",
+        f"    {ray}╱  │  ╲{R}    ",
+    ]
 
 
 def weather_icon(desc):
@@ -541,56 +631,71 @@ def watch_dashboard():
                 hhmm = time.strftime("%I:%M", lt)
                 ampm = time.strftime("%p", lt)
                 sec_s = time.strftime(":%S", lt)
-                date_s = time.strftime("%A · %b %d, %Y", lt)
+                date_s = time.strftime("%A, %b %d", lt)
 
                 clock_lines = render_big_clock(hhmm)
-                out = ["\033[H\033[2J", box_top("CLOCK")]
+                out = ["\033[H\033[2J", box_top(f"CLOCK · {date_s}")]
                 for i, cl in enumerate(clock_lines):
                     if i == 0:
                         suffix = f"  \033[1;36m{ampm}\033[0m \033[2m{sec_s}\033[0m"
                     elif i == 2:
                         suffix = f"  \033[1;37m{batt}\033[0m" + (f" \033[2m{temp}\033[0m" if temp else "")
                     elif i == 4:
-                        run_s = f"{running} job running" if running else "runner ready"
+                        run_s = f"{running} job active" if running else "runner ready"
                         run_c = "1;33" if running else "1;32"
                         suffix = f"  \033[{run_c}m● {run_s}\033[0m"
                     else:
                         suffix = ""
                     out.append(box_row(f"  \033[1;37m{cl}\033[0m{suffix}"))
-                out.append(box_row(f"  \033[1;35m{date_s}\033[0m"))
                 out.append(box_bot())
                 out.append("")
 
                 w = state.get("weather")
                 w_loc = w["loc"] if w else "WEATHER"
-                out.append(box_top(clip(f"WEATHER · {w_loc}", inner - 4)))
+                age_s = ""
+                if w:
+                    age_m = max(0, int((time.time() - w.get("ts", time.time())) // 60))
+                    age_s = " · live" if age_m < 2 else f" · {age_m}m"
+                out.append(box_top(clip(f"WEATHER · {w_loc}{age_s}", inner - 4)))
                 if not w:
                     out.append(box_row("  \033[2mFetching live weather…\033[0m"))
                     out.append(box_row("  \033[2m(Requires internet over USB-C / Wi-Fi)\033[0m"))
                 else:
-                    w_ic, w_col = weather_icon(w["desc"])
-                    age_m = max(0, int((time.time() - w.get("ts", time.time())) // 60))
-                    age_s = "live" if age_m < 2 else f"{age_m}m ago"
-                    left_w = f"  {w_ic}  {w['temp_f']}°F  {w['desc']}"
-                    right_w = f"{age_s} "
-                    gap_w = max(1, inner - len(left_w) - len(right_w))
-                    out.append(box_row(
-                        f"  \033[{w_col}m{w_ic}\033[0m  \033[1;37m{w['temp_f']}°F\033[0m  \033[1;36m{w['desc']}\033[0m{' ' * gap_w}\033[2m{right_w}\033[0m"
-                    ))
+                    art_lines = weather_art(w["desc"], tick, lt.tm_hour)
+                    tf = str(w.get("temp_f", "?"))
+                    temp_lines = render_big_clock(f"{tf}°")
+                    # Temperature tint by warmth
+                    try:
+                        tv = int(tf)
+                        t_col = "\033[38;2;255;120;90m" if tv >= 80 else (
+                            "\033[38;2;255;210;90m" if tv >= 65 else (
+                            "\033[38;2;130;220;255m" if tv <= 40 else "\033[1;37m"))
+                    except Exception:
+                        t_col = "\033[1;37m"
+
                     hi_lo = ""
                     if w.get("days"):
                         d0 = w["days"][0]
-                        hi_lo = f"  ·  H {d0['hi']}° / L {d0['lo']}°"
-                    det1 = f"  Feels {w['feels_f']}°F{hi_lo}"
-                    det2 = f"  Wind {w['wind_mph']} mph {w['wind_dir']}  ·  Humidity {w['hum']}%"
-                    out.append(box_row(f"\033[0;37m{clip(det1, inner)}\033[0m"))
-                    out.append(box_row(f"\033[2m{clip(det2, inner)}\033[0m"))
+                        hi_lo = f"H {d0['hi']}° / L {d0['lo']}°"
+                    info_col = [
+                        f"\033[1;36m{clip(w['desc'], 20)}\033[0m",
+                        f"\033[0;37mFeels {w['feels_f']}°F\033[0m",
+                        f"\033[0;37m{hi_lo}\033[0m" if hi_lo else "",
+                        f"\033[2mWind {w['wind_mph']} mph {w['wind_dir']}\033[0m",
+                        f"\033[2mHumidity {w['hum']}%\033[0m",
+                    ]
+                    for i in range(5):
+                        f_unit = "\033[2mF\033[0m" if i == 0 else " "
+                        row_s = f" {art_lines[i]}  {t_col}{temp_lines[i]}\033[0m{f_unit}   {info_col[i]}"
+                        out.append(box_row(row_s))
+
                     if w.get("days"):
+                        out.append(box_row(""))
                         fc_parts = []
                         for d in w["days"][:3]:
                             dic, _ = weather_icon(d.get("desc", ""))
                             fc_parts.append(f"{d['day']} {dic} {d['hi']}°/{d['lo']}°")
-                        fc_line = "  " + "   ".join(fc_parts)
+                        fc_line = "  " + "     ".join(fc_parts)
                         out.append(box_row(f"\033[1;34m{clip(fc_line, inner)}\033[0m"))
                 out.append(box_bot())
                 dots = "\033[2m○\033[0m \033[1;36m●\033[0m \033[2m swipe ⇄\033[0m"
