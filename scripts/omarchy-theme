@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, subprocess, sys, tomllib
+import json, os, subprocess, sys, tomllib
 from pathlib import Path
 
 THEMES_DIR = Path("/opt/omarchy/themes")
@@ -250,6 +250,19 @@ def apply_theme(name, reload_live=True):
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(name + "\n")
+    (STATE_DIR / "palette.json").write_text(json.dumps({
+        "name": name,
+        "is_light": is_light,
+        "has_wallpaper": wp is not None,
+        "bg": term_bg,
+        "surface": pill_bg,
+        "fg": fg,
+        "bright_fg": bright_fg,
+        "muted": muted,
+        "accent": accent,
+        "alpha": alpha_f,
+        "ansi": ansi,
+    }, indent=2))
 
     bg_directive = f'output * bg "{wp}" fill' if wp else f"output * bg {term_bg} solid_color"
     Path("/root/.config/sway/theme.conf").write_text(f"""# Omarchy theme: {name}

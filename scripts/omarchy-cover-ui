@@ -1,0 +1,1068 @@
+#!/usr/bin/env python3
+"""
+omarchy-cover-ui — Native Wayland (GTK3 + Cairo) 3.6" Cover OLED Instrument
+for Motorola Razr 2024 (aito / MT6878, 1056x1066).
+
+Zero terminal ASCII: true antialiased Cairo vector graphics, frosted glass cards
+over live 4K/WebP Omarchy wallpapers (or pure #000000 OLED black), animated vector
+weather illustrations, smooth Bezier CPU sparkline, 8-core live equalizer, and
+silky 1-finger touch swipe between Page 0 (Runner) and Page 1 (Clock & Weather).
+"""
+from collections import deque
+import json, math, os, shutil, struct, subprocess, threading, time, urllib.request
+from pathlib import Path
+
+import cairo
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+STATE_DIR = Path("/var/lib/omarchy-runner")
+LOG_DIR = Path("/var/log/omarchy-runner")
+JOBS_FILE = STATE_DIR / "jobs.json"
+WEATHER_FILE = STATE_DIR / "weather.json"
+PALETTE_FILE = Path("/root/.config/omarchy/palette.json")
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+# Exact 29x10 pixel matrix of the official OMARCHY pixel logo (rendered as crisp vector blocks!)
+OMARCHY_GRID = [
+    "      #                      ",
+    " #   ###   #  ##   ## # # # #",
+    "# # # # # # # # # #   # # # #",
+    "# # # # # # # # # #   # # # #",
+    "# # # # # ### ##  #   ### ###",
+    "# # # # # # # ### #   # #   #",
+    "# # # # # # # # # #   # #   #",
+    "# # # # # # # # # #   # # # #",
+    " #  # # # # # # #  ## # #  # ",
+    "              # #            ",
+]
+
+
+def hex_to_rgb(h, default=(0.45, 0.85, 0.95)):
+    try:
+        s = h.strip().lstrip("#")
+        return int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0
+    except Exception:
+        return default
+
+
+def read_sys(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except Exception:
+        return default
+
+
+def rrect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def draw_text(cr, text, x, y, size, color, weight=cairo.FONT_WEIGHT_NORMAL, family="JetBrainsMono Nerd Font", align="left"):
+    cr.select_font_face(family, cairo.FONT_SLANT_NORMAL, weight)
+    cr.set_font_size(size)
+    ext = cr.text_extents(text)
+    tx = x
+    if align == "right":
+        tx = x - ext.width - ext.x_bearing
+    elif align == "center":
+        tx = x - ext.width / 2.0 - ext.x_bearing
+    cr.set_source_rgba(*color)
+    cr.move_to(tx, y)
+    cr.show_text(text)
+    return ext.width
+
+
+def clip_text(cr, text, max_w, size, weight=cairo.FONT_WEIGHT_NORMAL, family="JetBrainsMono Nerd Font"):
+    cr.select_font_face(family, cairo.FONT_SLANT_NORMAL, weight)
+    cr.set_font_size(size)
+    if cr.text_extents(text).width <= max_w:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if cr.text_extents(text[:mid] + "…").width <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "…"
+
+
+# ── Telemetry & Data Helpers ──────────────────────────────────────────────────
+
+def load_palette():
+    default = {
+        "name": "hackerman", "is_light": False, "has_wallpaper": False,
+        "bg": "#000000", "surface": "#121622", "fg": "#ddf7ff",
+        "bright_fg": "#ffffff", "muted": "#6c7a96", "accent": "#50f7d4",
+        "alpha": 1.0,
+        "ansi": ["#000000", "#f7768e", "#50f872", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#ddf7ff"] * 2,
+    }
+    try:
+        if PALETTE_FILE.exists():
+            d = json.loads(PALETTE_FILE.read_text())
+            default.update(d)
+    except Exception:
+        pass
+    return default
+
+
+def load_jobs():
+    if not JOBS_FILE.exists():
+        return []
+    try:
+        jobs = json.loads(JOBS_FILE.read_text())
+    except Exception:
+        return []
+    for j in jobs:
+        if j.get("status") == "RUNNING":
+            rc_file = STATE_DIR / f"job-{j['id']}.rc"
+            if rc_file.exists():
+                parts = rc_file.read_text().strip().split()
+                j["rc"] = int(parts[0])
+                j["ended"] = float(parts[1]) if len(parts) > 1 else time.time()
+                j["status"] = "DONE" if j["rc"] == 0 else "FAIL"
+    return jobs
+
+
+def friendly_job_name(j):
+    if j.get("name"):
+        return j["name"]
+    cmd = (j.get("cmd") or "").strip()
+    if "isqrt" in cmd or "bench" in cmd.lower():
+        return "arm64-bench"
+    if "pytest" in cmd:
+        return "pytest-suite"
+    if cmd.startswith("python3 -c"):
+        return "python-task"
+    tok = cmd.split()[0] if cmd else "job"
+    return Path(tok).name
+
+
+def last_log_line(log_path):
+    try:
+        p = Path(log_path)
+        if not p.exists():
+            return ""
+        lines = [ln.strip() for ln in p.read_text(errors="replace").splitlines() if ln.strip()]
+        return lines[-1] if lines else ""
+    except Exception:
+        return ""
+
+
+def load_weather():
+    if WEATHER_FILE.exists():
+        try:
+            return json.loads(WEATHER_FILE.read_text())
+        except Exception:
+            pass
+    return None
+
+
+def fetch_weather_once():
+    try:
+        req = urllib.request.Request("https://wttr.in/?format=j1", headers={"User-Agent": "omarchy-razr/1.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+        cc = raw["current_condition"][0]
+        days = []
+        for d in raw.get("weather", [])[:3]:
+            dt = d.get("date", "")
+            try:
+                day_lbl = time.strftime("%a", time.strptime(dt, "%Y-%m-%d"))
+            except Exception:
+                day_lbl = dt[-5:]
+            hourly = d.get("hourly", [])
+            h_desc = hourly[min(4, len(hourly) - 1)].get("weatherDesc", [{}])[0].get("value", "") if hourly else ""
+            days.append({"day": day_lbl, "hi": d.get("maxtempF", "?"), "lo": d.get("mintempF", "?"), "desc": h_desc})
+        data = {
+            "ts": time.time(),
+            "temp_f": cc.get("temp_F", "?"),
+            "feels_f": cc.get("FeelsLikeF", "?"),
+            "desc": (cc.get("weatherDesc", [{}])[0].get("value") or "Unknown").strip(),
+            "hum": cc.get("humidity", "?"),
+            "wind_mph": cc.get("windspeedMiles", "?"),
+            "wind_dir": cc.get("winddir16Point", ""),
+            "days": days,
+        }
+        tmp = WEATHER_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(WEATHER_FILE)
+        return data
+    except Exception:
+        return load_weather()
+
+
+# ── Smooth Cairo Vector Weather Illustrations ─────────────────────────────────
+
+def draw_cloud(cr, cx, cy, scale, fill_top, fill_bot):
+    """Draw a smooth, fluffy multi-lobe vector cloud with vertical gradient."""
+    cr.save()
+    cr.translate(cx, cy)
+    cr.scale(scale, scale)
+
+    # Soft cloud silhouette
+    cr.new_path()
+    cr.arc(-34, 10, 22, math.pi * 0.5, math.pi * 1.55)
+    cr.arc(-14, -10, 26, math.pi * 1.05, math.pi * 1.88)
+    cr.arc(18, -6, 22, math.pi * 1.25, math.pi * 2.02)
+    cr.arc(36, 10, 18, math.pi * 1.45, math.pi * 0.5)
+    cr.close_path()
+
+    pat = cairo.LinearGradient(0, -34, 0, 32)
+    pat.add_color_stop_rgba(0.0, *fill_top)
+    pat.add_color_stop_rgba(1.0, *fill_bot)
+    cr.set_source(pat)
+    cr.fill()
+    cr.restore()
+
+
+def draw_sun(cr, cx, cy, scale, t, rays=True):
+    """Draw a glowing golden radial-gradient sun with smoothly rotating rounded rays."""
+    cr.save()
+    cr.translate(cx, cy)
+    cr.scale(scale, scale)
+
+    # Outer soft ambient glow
+    glow = cairo.RadialGradient(0, 0, 12, 0, 0, 56)
+    glow.add_color_stop_rgba(0.0, 1.0, 0.82, 0.25, 0.55)
+    glow.add_color_stop_rgba(0.55, 1.0, 0.65, 0.15, 0.18)
+    glow.add_color_stop_rgba(1.0, 1.0, 0.65, 0.15, 0.0)
+    cr.set_source(glow)
+    cr.arc(0, 0, 56, 0, math.tau)
+    cr.fill()
+
+    if rays:
+        cr.save()
+        cr.rotate(t * 0.25)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_width(5.5)
+        for i in range(8):
+            ang = i * math.tau / 8.0
+            pulse = 1.0 + 0.08 * math.sin(t * 2.5 + i)
+            r0, r1 = 31.0, 44.0 * pulse
+            cr.set_source_rgba(1.0, 0.78, 0.22, 0.92)
+            cr.move_to(math.cos(ang) * r0, math.sin(ang) * r0)
+            cr.line_to(math.cos(ang) * r1, math.sin(ang) * r1)
+            cr.stroke()
+        cr.restore()
+
+    # Sun core sphere gradient
+    core = cairo.RadialGradient(-7, -7, 3, 0, 0, 26)
+    core.add_color_stop_rgba(0.0, 1.0, 0.97, 0.75, 1.0)
+    core.add_color_stop_rgba(0.55, 1.0, 0.82, 0.24, 1.0)
+    core.add_color_stop_rgba(1.0, 0.98, 0.58, 0.12, 1.0)
+    cr.set_source(core)
+    cr.arc(0, 0, 24, 0, math.tau)
+    cr.fill()
+    cr.restore()
+
+
+def draw_moon(cr, cx, cy, scale, t):
+    """Draw a glowing crescent moon + gently twinkling 4-point vector stars."""
+    cr.save()
+    cr.translate(cx, cy)
+    cr.scale(scale, scale)
+
+    # Soft moonlight halo
+    glow = cairo.RadialGradient(-4, 0, 10, -4, 0, 54)
+    glow.add_color_stop_rgba(0.0, 0.95, 0.90, 0.60, 0.35)
+    glow.add_color_stop_rgba(1.0, 0.85, 0.85, 0.60, 0.0)
+    cr.set_source(glow)
+    cr.arc(-4, 0, 54, 0, math.tau)
+    cr.fill()
+
+    # Crescent using EVEN_ODD or clip
+    cr.save()
+    cr.arc(-6, 0, 28, 0, math.tau)
+    cr.clip()
+    cr.new_path()
+    cr.arc(-6, 0, 28, 0, math.tau)
+    cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+    cr.new_sub_path()
+    cr.arc(10, -8, 25, 0, math.tau)
+    pat = cairo.LinearGradient(-32, -28, 16, 28)
+    pat.add_color_stop_rgba(0.0, 1.0, 0.97, 0.82, 1.0)
+    pat.add_color_stop_rgba(1.0, 0.88, 0.76, 0.42, 1.0)
+    cr.set_source(pat)
+    cr.fill()
+    cr.restore()
+
+    # Twinkling 4-point stars
+    for sx, sy, sr, ph in [(28, -24, 7.5, 0.0), (36, 6, 5.0, 2.1), (-36, -22, 4.5, 4.0)]:
+        tw = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(t * 2.6 + ph))
+        r = sr * (0.8 + 0.25 * tw)
+        cr.set_source_rgba(1.0, 0.96, 0.78, tw)
+        cr.new_path()
+        cr.move_to(sx, sy - r)
+        cr.quadratic_curve_to(sx, sy, sx + r, sy) if hasattr(cr, "quadratic_curve_to") else cr.line_to(sx + r * 0.28, sy - r * 0.28)
+        cr.line_to(sx + r, sy)
+        cr.line_to(sx + r * 0.28, sy + r * 0.28)
+        cr.line_to(sx, sy + r)
+        cr.line_to(sx - r * 0.28, sy + r * 0.28)
+        cr.line_to(sx - r, sy)
+        cr.line_to(sx - r * 0.28, sy - r * 0.28)
+        cr.close_path()
+        cr.fill()
+    cr.restore()
+
+
+def draw_weather_icon(cr, desc, cx, cy, scale, t, hour, is_light=False):
+    d = (desc or "").lower()
+    c_top = (0.94, 0.96, 1.0, 0.98) if not is_light else (0.42, 0.48, 0.58, 0.95)
+    c_bot = (0.62, 0.69, 0.80, 0.95) if not is_light else (0.26, 0.31, 0.40, 0.95)
+    storm_top = (0.58, 0.64, 0.76, 0.98)
+    storm_bot = (0.32, 0.37, 0.48, 0.98)
+    drift = math.sin(t * 0.9) * 3.5 * scale
+
+    if any(k in d for k in ("thunder", "storm")):
+        draw_cloud(cr, cx + drift * 0.5, cy - 10 * scale, scale * 0.95, storm_top, storm_bot)
+        # Glowing lightning bolt
+        flash = 0.65 + 0.35 * (0.5 + 0.5 * math.sin(t * 5.0))
+        cr.save()
+        cr.translate(cx, cy + 16 * scale)
+        cr.scale(scale, scale)
+        cr.set_source_rgba(1.0, 0.86, 0.22, flash)
+        cr.move_to(2, -12)
+        cr.line_to(-12, 8)
+        cr.line_to(-1, 8)
+        cr.line_to(-8, 28)
+        cr.line_to(14, 2)
+        cr.line_to(2, 2)
+        cr.close_path()
+        cr.fill()
+        cr.restore()
+    elif any(k in d for k in ("snow", "sleet", "blizzard", "ice")):
+        draw_cloud(cr, cx + drift * 0.4, cy - 10 * scale, scale * 0.95, c_top, c_bot)
+        cr.save()
+        cr.translate(cx, cy + 16 * scale)
+        cr.scale(scale, scale)
+        for i, bx in enumerate([-26, -8, 10, 26]):
+            prog = (t * 0.55 + i * 0.27) % 1.0
+            sy = -2 + prog * 34
+            sx = bx + math.sin(t * 2.0 + i) * 4
+            a = math.sin(prog * math.pi)
+            cr.set_source_rgba(0.75, 0.95, 1.0, a * 0.95)
+            cr.arc(sx, sy, 3.6, 0, math.tau)
+            cr.fill()
+        cr.restore()
+    elif any(k in d for k in ("rain", "drizzle", "shower")):
+        draw_cloud(cr, cx + drift * 0.4, cy - 12 * scale, scale * 0.95, storm_top, storm_bot)
+        cr.save()
+        cr.translate(cx, cy + 12 * scale)
+        cr.scale(scale, scale)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_width(4.0)
+        for i, bx in enumerate([-24, -8, 8, 24]):
+            prog = (t * 1.45 + i * 0.29) % 1.0
+            ry = 2 + prog * 28
+            rx = bx - prog * 10
+            a = math.sin(prog * math.pi)
+            cr.set_source_rgba(0.38, 0.76, 1.0, a * 0.95)
+            cr.move_to(rx, ry)
+            cr.line_to(rx - 5, ry + 11)
+            cr.stroke()
+        cr.restore()
+    elif any(k in d for k in ("fog", "mist", "haze")):
+        draw_cloud(cr, cx + drift * 0.5, cy - 12 * scale, scale * 0.85, c_top, c_bot)
+        cr.save()
+        cr.translate(cx, cy + 16 * scale)
+        cr.scale(scale, scale)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_width(5.5)
+        for idx, (lx, rx, ly) in enumerate([(-34, 34, 0), (-24, 36, 12), (-32, 22, 24)]):
+            sh_x = math.sin(t * 0.8 + idx) * 4
+            cr.set_source_rgba(0.75, 0.82, 0.92, 0.65 - idx * 0.12)
+            cr.move_to(lx + sh_x, ly)
+            cr.line_to(rx + sh_x, ly)
+            cr.stroke()
+        cr.restore()
+    elif any(k in d for k in ("partly", "scattered")):
+        draw_sun(cr, cx - 18 * scale, cy - 14 * scale, scale * 0.72, t, rays=True)
+        draw_cloud(cr, cx + 10 * scale + drift * 0.5, cy + 10 * scale, scale * 0.88, c_top, c_bot)
+    elif any(k in d for k in ("cloud", "overcast")):
+        # Layered fluffy dual-cloud with subtle drift
+        back_top = (0.72, 0.78, 0.88, 0.65) if not is_light else (0.55, 0.60, 0.70, 0.65)
+        back_bot = (0.45, 0.52, 0.64, 0.60) if not is_light else (0.38, 0.44, 0.54, 0.60)
+        draw_cloud(cr, cx + 16 * scale - drift * 0.4, cy - 12 * scale, scale * 0.72, back_top, back_bot)
+        draw_cloud(cr, cx - 6 * scale + drift * 0.6, cy + 8 * scale, scale * 0.98, c_top, c_bot)
+    else:
+        if hour < 6 or hour >= 20:
+            draw_moon(cr, cx, cy, scale * 1.05, t)
+        else:
+            draw_sun(cr, cx, cy, scale * 1.05, t, rays=True)
+
+
+# ── Main Native Wayland Application ──────────────────────────────────────────
+
+class OmarchyCoverApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Omarchy-Runner")
+        self.set_decorated(False)
+        self.set_app_paintable(True)
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+
+        self.da = Gtk.DrawingArea()
+        self.da.connect("draw", self.on_draw)
+        self.add(self.da)
+
+        # State
+        self.target_page = 0
+        self.page_pos = 0.0  # smooth animated slide position 0.0..1.0
+        self.t0 = time.monotonic()
+        self.palette = load_palette()
+        self.pal_mtime = 0.0
+
+        self.prev_cpu = None
+        self.prev_net = None
+        self.cpu_pct = 0.0
+        self.cores = [0.0] * 8
+        self.cores_smooth = [0.0] * 8
+        self.cpu_hist = deque([1.5] * 45, maxlen=45)
+        self.ghz = "1.60 GHz"
+        self.mem_used = 0.4
+        self.mem_tot = 7.0
+        self.ufs_pct = 2.0
+        self.ufs_free = 196.0
+        self.up_str = "0h00m"
+        self.batt = "65%"
+        self.temp_c = "28°"
+        self.ip_addr = "172.16.42.1"
+        self.link_lbl = "USB-C"
+        self.net_if = "usb0"
+        self.rx_s = 0.0
+        self.tx_s = 0.0
+        self.jobs = []
+        self.weather = load_weather()
+
+        # Touch/Mouse swipe support (both GTK pointer AND direct evdev gdx_cli_0)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.drag_x = None
+        self.connect("button-press-event", self.on_btn_press)
+        self.connect("button-release-event", self.on_btn_release)
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", Gtk.main_quit)
+
+        self.start_evdev_swipe_thread()
+        self.start_weather_thread()
+        self.poll_stats()
+
+        GLib.timeout_add(1000, self.poll_stats)
+        GLib.timeout_add(33, self.on_frame_tick)  # smooth ~30 FPS vector animation & swipe slide
+
+    def flip_page(self, step=1):
+        self.target_page = (self.target_page + step) % 2
+
+    def on_btn_press(self, _w, ev):
+        self.drag_x = ev.x
+
+    def on_btn_release(self, _w, ev):
+        if self.drag_x is not None and abs(ev.x - self.drag_x) > 85:
+            self.flip_page(1 if ev.x < self.drag_x else -1)
+        self.drag_x = None
+
+    def on_key_press(self, _w, ev):
+        if ev.keyval in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Tab, Gdk.KEY_space):
+            self.flip_page(1)
+
+    def start_weather_thread(self):
+        def _loop():
+            while True:
+                w = fetch_weather_once()
+                if w:
+                    self.weather = w
+                time.sleep(600)
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def start_evdev_swipe_thread(self):
+        ev_fmt = "llHHi"
+        ev_sz = struct.calcsize(ev_fmt)
+
+        def _loop():
+            while True:
+                dev = None
+                for ev in sorted(Path("/sys/class/input").glob("event*")):
+                    if read_sys(ev / "device/name").startswith("gdx_cli"):
+                        dev = f"/dev/input/{ev.name}"
+                        break
+                if not dev or not Path(dev).exists():
+                    time.sleep(2.0)
+                    continue
+                try:
+                    with open(dev, "rb", buffering=0) as f:
+                        touching = False
+                        sx = sy = cx = cy = None
+                        while True:
+                            raw = f.read(ev_sz)
+                            if len(raw) < ev_sz:
+                                break
+                            _s, _u, etype, code, val = struct.unpack(ev_fmt, raw)
+                            if etype == 3:
+                                if code == 0x39:
+                                    if val >= 0:
+                                        touching = True
+                                        sx = sy = cx = cy = None
+                                    else:
+                                        bl = read_sys("/sys/class/leds/lcd-backlight1/brightness", "1")
+                                        awake = bl.isdigit() and int(bl) > 0
+                                        if touching and awake and sx is not None and cx is not None:
+                                            dx = cx - sx
+                                            dy = (cy - sy) if (sy is not None and cy is not None) else 0
+                                            if abs(dx) > 1800 and abs(dx) > abs(dy) * 1.2:
+                                                GLib.idle_add(self.flip_page, 1 if dx < 0 else -1)
+                                        touching = False
+                                elif code == 0x35:
+                                    cx = val
+                                    if sx is None:
+                                        sx = val
+                                elif code == 0x36:
+                                    cy = val
+                                    if sy is None:
+                                        sy = val
+                except Exception:
+                    time.sleep(1.0)
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def poll_stats(self):
+        # Refresh theme palette if updated by omarchy-theme
+        try:
+            if PALETTE_FILE.exists():
+                mt = PALETTE_FILE.stat().st_mtime
+                if mt != self.pal_mtime:
+                    self.pal_mtime = mt
+                    self.palette = load_palette()
+        except Exception:
+            pass
+
+        # CPU overall + 8 cores
+        cur = {}
+        try:
+            for line in Path("/proc/stat").read_text().splitlines():
+                if line.startswith("cpu"):
+                    parts = line.split()
+                    nums = list(map(int, parts[1:8]))
+                    cur[parts[0]] = (nums[3] + nums[4], sum(nums))
+                else:
+                    break
+            if self.prev_cpu is not None:
+                def pct(k):
+                    if k not in cur or k not in self.prev_cpu:
+                        return 0.0
+                    di = cur[k][0] - self.prev_cpu[k][0]
+                    dt = cur[k][1] - self.prev_cpu[k][1]
+                    return max(0.0, min(100.0, 100.0 * (1.0 - di / dt))) if dt > 0 else 0.0
+                self.cpu_pct = pct("cpu")
+                self.cores = [pct(f"cpu{i}") for i in range(8)]
+            self.prev_cpu = cur
+            self.cpu_hist.append(self.cpu_pct)
+        except Exception:
+            pass
+
+        # Peak frequency
+        best = 0
+        for i in range(8):
+            raw = read_sys(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq")
+            if raw.isdigit():
+                best = max(best, int(raw))
+        if best > 0:
+            self.ghz = f"{best / 1_000_000:.2f} GHz"
+
+        # Memory & UFS
+        try:
+            info = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, v = line.split(":", 1)
+                info[k] = int(v.strip().split()[0])
+            self.mem_tot = info.get("MemTotal", 1) / 1048576
+            self.mem_used = self.mem_tot - info.get("MemAvailable", 0) / 1048576
+            du = shutil.disk_usage("/")
+            self.ufs_pct = 100.0 * du.used / max(du.total, 1)
+            self.ufs_free = du.free / (1024**3)
+            up_s = int(float(Path("/proc/uptime").read_text().split()[0]))
+            uh, um = divmod(up_s // 60, 60)
+            self.up_str = f"{uh}h{um:02d}m"
+        except Exception:
+            pass
+
+        # Battery & temp
+        for name in ("battery", "smart_battery", "cw2217-main", "main_battery"):
+            cap = read_sys(f"/sys/class/power_supply/{name}/capacity")
+            if cap:
+                st = read_sys(f"/sys/class/power_supply/{name}/status")
+                self.batt = ("+" if st.lower() == "charging" else "") + f"{cap}%"
+                break
+        for z in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+            if read_sys(z / "type") in ("battery", "main_battery", "soc_max", "cpu_max"):
+                raw = read_sys(z / "temp")
+                if raw.lstrip("-").isdigit():
+                    val = int(raw)
+                    self.temp_c = f"{val // 1000 if abs(val) > 200 else val}°C"
+                    break
+
+        # IP & Net rate
+        try:
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True)
+            for line in out.splitlines():
+                parts = line.split()
+                if parts[1] != "lo":
+                    self.net_if = parts[1]
+                    self.ip_addr = parts[3].split("/")[0]
+                    self.link_lbl = "USB-C" if self.net_if.startswith(("usb", "ncm")) else self.net_if
+                    break
+            now = time.monotonic()
+            for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+                nm, rest = line.split(":", 1)
+                if nm.strip() == self.net_if:
+                    cols = rest.split()
+                    rx, tx = int(cols[0]), int(cols[8])
+                    if self.prev_net is not None:
+                        dt = max(0.1, now - self.prev_net[2])
+                        self.rx_s = max(0.0, (rx - self.prev_net[0]) / dt)
+                        self.tx_s = max(0.0, (tx - self.prev_net[1]) / dt)
+                    self.prev_net = (rx, tx, now)
+                    break
+        except Exception:
+            pass
+
+        self.jobs = load_jobs()
+        return True
+
+    def on_frame_tick(self):
+        # Smoothly ease page slide + core equalizer bars
+        diff = float(self.target_page) - self.page_pos
+        if abs(diff) < 0.004:
+            self.page_pos = float(self.target_page)
+        else:
+            self.page_pos += diff * 0.24
+        for i in range(8):
+            self.cores_smooth[i] += (self.cores[i] - self.cores_smooth[i]) * 0.22
+        # Check palette changes rapidly (~100ms feel)
+        try:
+            if PALETTE_FILE.exists():
+                mt = PALETTE_FILE.stat().st_mtime
+                if mt != self.pal_mtime:
+                    self.pal_mtime = mt
+                    self.palette = load_palette()
+        except Exception:
+            pass
+        self.da.queue_draw()
+        return True
+
+    def fmt_rate(self, bps):
+        if bps >= 1048576:
+            return f"{bps/1048576:.1f}M"
+        if bps >= 1024:
+            return f"{bps/1024:.0f}K"
+        return f"{bps:.0f}B"
+
+    # ── Theme Color Helpers ──
+    def theme_colors(self):
+        p = self.palette
+        is_light = bool(p.get("is_light", False))
+        has_wp = bool(p.get("has_wallpaper", False))
+        bg = hex_to_rgb(p.get("bg", "#000000"))
+        fg = hex_to_rgb(p.get("fg", "#e8f2ff"))
+        bfg = hex_to_rgb(p.get("bright_fg", "#ffffff"))
+        acc = hex_to_rgb(p.get("accent", "#50f7d4"))
+        ansi = p.get("ansi", [])
+        c_green = hex_to_rgb(ansi[2] if len(ansi) > 2 else "#50f872")
+        c_yellow = hex_to_rgb(ansi[3] if len(ansi) > 3 else "#e0af68")
+        c_blue = hex_to_rgb(ansi[4] if len(ansi) > 4 else "#7aa2f7")
+        c_mag = hex_to_rgb(ansi[5] if len(ansi) > 5 else "#bb9af7")
+        c_cyan = hex_to_rgb(ansi[6] if len(ansi) > 6 else "#7dcfff")
+        c_red = hex_to_rgb(ansi[1] if len(ansi) > 1 else "#f7768e")
+
+        # True OLED pitch black when no wallpaper; subtle frosted dark tint when wallpaper active
+        win_alpha = 0.45 if has_wp else 1.0
+        card_alpha = 0.80 if has_wp else (0.94 if is_light else 0.90)
+        card_bg = (bg[0], bg[1], bg[2], card_alpha) if not is_light else (1.0, 1.0, 1.0, 0.86)
+        border = (acc[0], acc[1], acc[2], 0.48 if not is_light else 0.55)
+        muted = (fg[0], fg[1], fg[2], 0.58)
+        return {
+            "is_light": is_light, "has_wp": has_wp,
+            "win_bg": (bg[0], bg[1], bg[2], win_alpha),
+            "card_bg": card_bg, "border": border,
+            "fg": (*fg, 0.96), "bfg": (*bfg, 1.0), "muted": muted,
+            "acc": (*acc, 1.0), "green": (*c_green, 1.0), "yellow": (*c_yellow, 1.0),
+            "blue": (*c_blue, 1.0), "mag": (*c_mag, 1.0), "cyan": (*c_cyan, 1.0), "red": (*c_red, 1.0),
+        }
+
+    def draw_card(self, cr, x, y, w, h, c, r=18):
+        rrect(cr, x, y, w, h, r)
+        cr.set_source_rgba(*c["card_bg"])
+        cr.fill_preserve()
+        cr.set_source_rgba(*c["border"])
+        cr.set_line_width(1.6)
+        cr.stroke()
+
+    def draw_omarchy_dock(self, cr, W, H, c):
+        """Crisp vector-block OMARCHY logo + smooth sliding page indicator in bottom-left camera pocket."""
+        px = 12.0
+        ox = 36.0
+        oy = H - 178.0
+        # Subtle glow shadow
+        cr.set_source_rgba(c["green"][0], c["green"][1], c["green"][2], 0.22)
+        for r_i, row in enumerate(OMARCHY_GRID):
+            for c_i, ch in enumerate(row):
+                if ch != " ":
+                    cr.rectangle(ox + c_i * px - 1.5, oy + r_i * px - 1.5, px + 3, px + 3)
+        cr.fill()
+        # Crisp foreground blocks
+        cr.set_source_rgba(*c["green"])
+        for r_i, row in enumerate(OMARCHY_GRID):
+            for c_i, ch in enumerate(row):
+                if ch != " ":
+                    cr.rectangle(ox + c_i * px, oy + r_i * px, px - 0.6, px - 0.6)
+        cr.fill()
+
+        # Sleek animated pill page indicator right under logo
+        iy = oy + len(OMARCHY_GRID) * px + 24.0
+        for p_idx in range(2):
+            active_amt = max(0.0, 1.0 - abs(self.page_pos - p_idx))
+            pw = 16.0 + 30.0 * active_amt
+            px_pos = ox + (0 if p_idx == 0 else (24.0 + 30.0 * (1.0 - active_amt) + 8.0))
+            col = c["acc"] if active_amt > 0.4 else c["muted"]
+            rrect(cr, px_pos, iy, pw, 8.0, 4.0)
+            cr.set_source_rgba(*col)
+            cr.fill()
+        lbl = "RUNNER" if self.target_page == 0 else "WEATHER"
+        draw_text(cr, f"{lbl}  ⇄", ox + 84.0, iy + 8.5, 16, c["muted"], cairo.FONT_WEIGHT_BOLD)
+
+    def draw_page_runner(self, cr, ox, W, H, c, t):
+        pad = 28.0
+        cw = W - 2 * pad
+        running = sum(1 for j in self.jobs if j.get("status") == "RUNNING")
+        done_cnt = sum(1 for j in self.jobs if j.get("status") == "DONE")
+
+        # ── Top Frameless Header Strip ──
+        hy = 20.0
+        # Glowing RUNNER pill
+        rrect(cr, ox + pad, hy, 128, 38, 10)
+        cr.set_source_rgba(*c["acc"])
+        cr.fill()
+        pill_txt = (0.04, 0.05, 0.08, 1.0) if not c["is_light"] else (1.0, 1.0, 1.0, 1.0)
+        draw_text(cr, "RUNNER", ox + pad + 64, hy + 26, 20, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
+
+        draw_text(cr, f"ssh root@{self.ip_addr}", ox + pad + 144, hy + 26, 22, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"· {self.link_lbl}", ox + pad + 448, hy + 26, 19, c["muted"])
+
+        # Right status dot + battery/temp
+        pulse = 0.55 + 0.45 * math.sin(t * 3.0)
+        st_col = c["yellow"] if running > 0 else c["green"]
+        st_txt = f"{running} ACTIVE" if running > 0 else "READY"
+        cr.set_source_rgba(st_col[0], st_col[1], st_col[2], pulse)
+        cr.arc(ox + W - pad - 210, hy + 19, 7.0, 0, math.tau)
+        cr.fill()
+        draw_text(cr, st_txt, ox + W - pad - 196, hy + 26, 19, st_col, cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"{self.batt}  {self.temp_c}", ox + W - pad, hy + 26, 19, c["fg"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        # Subline
+        draw_text(cr, f"RAZR 2024 · ZERO ANDROID · PID 1 · UP {self.up_str}", ox + pad + 2, hy + 64, 16, c["muted"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, self.ghz, ox + W - pad, hy + 64, 18, c["mag"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        # ── 2-Column Frosted Glass Telemetry Card ──
+        ty, th = hy + 82, 340.0
+        self.draw_card(cr, ox + pad, ty, cw, th, c, r=20)
+        split_x = ox + pad + cw * 0.56
+
+        # Vertical subtle divider
+        cr.set_source_rgba(*c["border"])
+        cr.set_line_width(1.2)
+        cr.move_to(split_x, ty + 20)
+        cr.line_to(split_x, ty + th - 20)
+        cr.stroke()
+
+        # Left col: Smooth Bezier CPU Area Graph
+        lx = ox + pad + 24
+        lw = (split_x - lx) - 24
+        draw_text(cr, "CPU LOAD", lx, ty + 34, 15, c["acc"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"{self.cpu_pct:4.1f}%", lx + lw, ty + 36, 22, c["bfg"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        gx, gy, gw, gh = lx, ty + 52, lw, 134.0
+        # Subtle gridlines
+        cr.set_source_rgba(c["fg"][0], c["fg"][1], c["fg"][2], 0.08)
+        cr.set_line_width(1.0)
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            cr.move_to(gx, gy + gh * frac)
+            cr.line_to(gx + gw, gy + gh * frac)
+            cr.stroke()
+
+        pts = list(self.cpu_hist)
+        n = len(pts)
+        if n >= 2:
+            coords = [(gx + gw * i / (n - 1), gy + gh - (max(2.0, min(100.0, v)) / 100.0) * (gh - 8)) for i, v in enumerate(pts)]
+            # Area fill gradient
+            cr.new_path()
+            cr.move_to(coords[0][0], gy + gh)
+            cr.line_to(coords[0][0], coords[0][1])
+            for i in range(1, n):
+                mx = (coords[i - 1][0] + coords[i][0]) / 2.0
+                cr.curve_to(mx, coords[i - 1][1], mx, coords[i][1], coords[i][0], coords[i][1])
+            cr.line_to(coords[-1][0], gy + gh)
+            cr.close_path()
+            grad = cairo.LinearGradient(0, gy, 0, gy + gh)
+            grad.add_color_stop_rgba(0.0, c["acc"][0], c["acc"][1], c["acc"][2], 0.42)
+            grad.add_color_stop_rgba(1.0, c["acc"][0], c["acc"][1], c["acc"][2], 0.02)
+            cr.set_source(grad)
+            cr.fill()
+
+            # Glowing top curve stroke
+            cr.new_path()
+            cr.move_to(coords[0][0], coords[0][1])
+            for i in range(1, n):
+                mx = (coords[i - 1][0] + coords[i][0]) / 2.0
+                cr.curve_to(mx, coords[i - 1][1], mx, coords[i][1], coords[i][0], coords[i][1])
+            cr.set_source_rgba(*c["acc"])
+            cr.set_line_width(3.0)
+            cr.stroke()
+
+            # Live endpoint beacon dot
+            ex, ey = coords[-1]
+            cr.set_source_rgba(*c["bfg"])
+            cr.arc(ex, ey, 4.5, 0, math.tau)
+            cr.fill()
+
+        # Left bottom: RAM & UFS smooth capsule meters
+        mem_pct = 100.0 * self.mem_used / max(self.mem_tot, 0.1)
+        for idx, (lbl, pct, tail, col) in enumerate([
+            ("RAM", mem_pct, f"{self.mem_used:.1f} / {self.mem_tot:.0f} GB", c["cyan"]),
+            ("UFS", self.ufs_pct, f"{self.ufs_free:.0f} GB free", c["blue"]),
+        ]):
+            my = ty + 224 + idx * 54
+            draw_text(cr, lbl, lx, my, 17, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+            draw_text(cr, tail, lx + lw, my, 16, c["muted"], align="right")
+            # Capsule track
+            rrect(cr, lx, my + 12, lw, 11, 5.5)
+            cr.set_source_rgba(c["fg"][0], c["fg"][1], c["fg"][2], 0.12)
+            cr.fill()
+            fw = max(14.0, lw * min(100.0, pct) / 100.0)
+            rrect(cr, lx, my + 12, fw, 11, 5.5)
+            cr.set_source_rgba(*col)
+            cr.fill()
+
+        # Right col: Smooth 8-Core Equalizer + Net Throughput
+        rx = split_x + 24
+        rw = (ox + pad + cw - 24) - rx
+        draw_text(cr, "8-CORE EQ", rx, ty + 34, 15, c["acc"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, "MT6878 · 4L+4B", rx + rw, ty + 34, 14, c["muted"], align="right")
+
+        eq_y, eq_h = ty + 54, 134.0
+        gap_b = 12.0
+        cluster_gap = 14.0
+        bar_w = (rw - 6 * gap_b - cluster_gap) / 8.0
+        for i in range(8):
+            bx = rx + i * (bar_w + gap_b) + (cluster_gap if i >= 4 else 0)
+            # Background track
+            rrect(cr, bx, eq_y, bar_w, eq_h, bar_w / 2.0)
+            cr.set_source_rgba(c["fg"][0], c["fg"][1], c["fg"][2], 0.10)
+            cr.fill()
+            # Live capsule fill
+            val = max(6.0, min(100.0, self.cores_smooth[i]))
+            bh = eq_h * val / 100.0
+            bcol = c["red"] if val >= 80 else (c["yellow"] if val >= 45 else (c["cyan"] if i >= 4 else c["green"]))
+            rrect(cr, bx, eq_y + eq_h - bh, bar_w, bh, bar_w / 2.0)
+            cr.set_source_rgba(*bcol)
+            cr.fill()
+            draw_text(cr, str(i), bx + bar_w / 2.0, eq_y + eq_h + 20, 13, c["muted"], align="center")
+
+        # Right bottom stats
+        draw_text(cr, "USB-C NET", rx, ty + 244, 14, c["muted"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"↓ {self.fmt_rate(self.rx_s)}/s   ↑ {self.fmt_rate(self.tx_s)}/s", rx, ty + 272, 19, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, "DISPLAY", rx, ty + 306, 14, c["muted"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, "Dual OLED KMS/DRM", rx + rw, ty + 306, 15, c["green"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        # ── Jobs Glass Card ──
+        jy, jh = ty + th + 20, 210.0
+        self.draw_card(cr, ox + pad, jy, cw, jh, c, r=20)
+        draw_text(cr, "OFFLOADED JOBS", ox + pad + 24, jy + 34, 15, c["acc"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"{running} running · {done_cnt} completed", ox + W - pad - 24, jy + 34, 15, c["muted"], align="right")
+
+        if not self.jobs:
+            draw_text(cr, "Idle — ready for ARM64 compute jobs over SSH", ox + pad + 24, jy + 92, 19, c["muted"])
+            draw_text(cr, 'omarchy-runner submit --name bench "<cmd>"', ox + pad + 24, jy + 132, 18, c["cyan"])
+        else:
+            recent = self.jobs[-2:][::-1]
+            row_y = jy + 78
+            for idx, j in enumerate(recent):
+                dur = (j.get("ended") or time.time()) - j.get("started", time.time())
+                st = j.get("status", "DONE")
+                scol = c["yellow"] if st == "RUNNING" else (c["green"] if st == "DONE" else c["red"])
+                badge = "●" if st == "RUNNING" else ("✓" if st == "DONE" else "✕")
+                draw_text(cr, badge, ox + pad + 24, row_y, 22, scol, cairo.FONT_WEIGHT_BOLD)
+                draw_text(cr, f"#{j['id']}  {friendly_job_name(j)}", ox + pad + 56, row_y, 22, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+                draw_text(cr, f"{dur:.2f}s", ox + W - pad - 24, row_y, 20, c["muted"], cairo.FONT_WEIGHT_BOLD, align="right")
+                if idx == 0:
+                    prev = last_log_line(j.get("log", ""))
+                    if prev:
+                        pv = clip_text(cr, prev, cw - 86, 18)
+                        draw_text(cr, "▸", ox + pad + 56, row_y + 34, 18, c["acc"], cairo.FONT_WEIGHT_BOLD)
+                        draw_text(cr, pv, ox + pad + 78, row_y + 34, 18, c["fg"])
+                    row_y += 72
+                else:
+                    row_y += 42
+
+    def draw_page_clock_weather(self, cr, ox, W, H, c, t):
+        pad = 28.0
+        cw = W - 2 * pad
+        lt = time.localtime()
+        hh = time.strftime("%I", lt)
+        mm = time.strftime("%M", lt)
+        ampm = time.strftime("%p", lt)
+        sec_f = lt.tm_sec + (time.time() % 1.0)
+        date_s = time.strftime("%A, %B %d", lt)
+        running = sum(1 for j in self.jobs if j.get("status") == "RUNNING")
+
+        # ── Top Header Strip ──
+        hy = 20.0
+        rrect(cr, ox + pad, hy, 128, 38, 10)
+        cr.set_source_rgba(*c["mag"])
+        cr.fill()
+        pill_txt = (0.04, 0.05, 0.08, 1.0) if not c["is_light"] else (1.0, 1.0, 1.0, 1.0)
+        draw_text(cr, "CLOCK", ox + pad + 64, hy + 26, 20, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
+        draw_text(cr, date_s, ox + pad + 148, hy + 26, 22, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"{self.batt}  {self.temp_c}", ox + W - pad, hy + 26, 19, c["fg"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        # ── Hero Clock Glass Card ──
+        cy, ch = hy + 56, 210.0
+        self.draw_card(cr, ox + pad, cy, cw, ch, c, r=22)
+
+        # Giant razor-sharp vector clock typography
+        cx_time = ox + pad + 42
+        by_time = cy + 146
+        w_hh = draw_text(cr, hh, cx_time, by_time, 124, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
+        # Smooth pulsing colon
+        col_a = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(t * math.pi))
+        w_col = draw_text(cr, ":", cx_time + w_hh + 10, by_time - 10, 118, (c["acc"][0], c["acc"][1], c["acc"][2], col_a), cairo.FONT_WEIGHT_BOLD, "Sans")
+        w_mm = draw_text(cr, mm, cx_time + w_hh + w_col + 22, by_time, 124, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
+
+        # Right side of clock card: AM/PM badge, smooth seconds bar, runner pill
+        rx = ox + pad + 510
+        rrect(cr, rx, cy + 44, 72, 36, 9)
+        cr.set_source_rgba(*c["acc"])
+        cr.fill()
+        draw_text(cr, ampm, rx + 36, cy + 69, 20, pill_txt, cairo.FONT_WEIGHT_BOLD, align="center")
+        draw_text(cr, f":{lt.tm_sec:02d}", rx + 88, cy + 70, 26, c["muted"], cairo.FONT_WEIGHT_BOLD)
+
+        # Smooth 30fps seconds progress sweep
+        sb_w = (ox + W - pad - 34) - rx
+        rrect(cr, rx, cy + 100, sb_w, 10, 5)
+        cr.set_source_rgba(c["fg"][0], c["fg"][1], c["fg"][2], 0.14)
+        cr.fill()
+        rrect(cr, rx, cy + 100, max(10.0, sb_w * (sec_f / 60.0)), 10, 5)
+        cr.set_source_rgba(*c["acc"])
+        cr.fill()
+
+        # Runner heartbeat pill inside clock card
+        rc = c["yellow"] if running > 0 else c["green"]
+        cr.set_source_rgba(*rc)
+        cr.arc(rx + 8, cy + 144, 6.5, 0, math.tau)
+        cr.fill()
+        draw_text(cr, f"{running} job running" if running else "Runner online · ready", rx + 24, cy + 150, 18, c["fg"], cairo.FONT_WEIGHT_BOLD)
+
+        # ── Hero Native Vector Weather Glass Card ──
+        wy, wh = cy + ch + 22, 392.0
+        self.draw_card(cr, ox + pad, wy, cw, wh, c, r=22)
+
+        loc_lbl = os.environ.get("OMARCHY_LOC", "").strip() or "LOCAL WEATHER"
+        draw_text(cr, loc_lbl.upper(), ox + pad + 28, wy + 36, 15, c["acc"], cairo.FONT_WEIGHT_BOLD)
+        w = self.weather
+        if not w:
+            draw_text(cr, "Fetching live weather…", ox + pad + 28, wy + 130, 26, c["muted"])
+            return
+
+        age_m = max(0, int((time.time() - w.get("ts", time.time())) // 60))
+        draw_text(cr, "LIVE" if age_m < 2 else f"{age_m}m ago", ox + W - pad - 28, wy + 36, 15, c["muted"], cairo.FONT_WEIGHT_BOLD, align="right")
+
+        # Left: Animated Smooth Vector Weather Illustration!
+        draw_weather_icon(cr, w.get("desc", ""), ox + pad + 142, wy + 142, 1.55, t, lt.tm_hour, c["is_light"])
+
+        # Center: GIANT 124px Temperature!
+        tf = str(w.get("temp_f", "--"))
+        try:
+            tv = int(tf)
+            tcol = (1.0, 0.48, 0.36, 1.0) if tv >= 80 else (
+                   (1.0, 0.82, 0.32, 1.0) if tv >= 65 else (
+                   (0.48, 0.84, 1.0, 1.0) if tv <= 42 else c["bfg"]))
+        except Exception:
+            tcol = c["bfg"]
+        tw = draw_text(cr, f"{tf}°", ox + pad + 276, wy + 178, 126, tcol, cairo.FONT_WEIGHT_BOLD, "Sans")
+        draw_text(cr, "F", ox + pad + 280 + tw, wy + 106, 34, c["muted"], cairo.FONT_WEIGHT_BOLD, "Sans")
+
+        # Right: Condition + Details
+        dx = ox + pad + 558
+        draw_text(cr, clip_text(cr, w.get("desc", ""), cw - 580, 26, cairo.FONT_WEIGHT_BOLD, "Sans"), dx, wy + 98, 26, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans")
+        hi_lo = f"H {w['days'][0]['hi']}°  ·  L {w['days'][0]['lo']}°" if w.get("days") else ""
+        draw_text(cr, f"Feels {w.get('feels_f', '?')}°F", dx, wy + 134, 20, c["fg"])
+        if hi_lo:
+            draw_text(cr, hi_lo, dx, wy + 164, 20, c["acc"], cairo.FONT_WEIGHT_BOLD)
+        draw_text(cr, f"Wind {w.get('wind_mph', '?')} mph {w.get('wind_dir', '')}", dx, wy + 194, 18, c["muted"])
+        draw_text(cr, f"Humidity {w.get('hum', '?')}%", dx, wy + 220, 18, c["muted"])
+
+        # Bottom of Weather Card: 3-Column Mini Vector Forecast!
+        fy = wy + 252
+        cr.set_source_rgba(*c["border"])
+        cr.set_line_width(1.2)
+        cr.move_to(ox + pad + 24, fy)
+        cr.line_to(ox + W - pad - 24, fy)
+        cr.stroke()
+
+        days = w.get("days", [])[:3]
+        if days:
+            col_w = (cw - 48) / len(days)
+            for idx, d in enumerate(days):
+                fx = ox + pad + 24 + idx * col_w
+                if idx > 0:
+                    cr.set_source_rgba(*c["border"])
+                    cr.set_line_width(1.0)
+                    cr.move_to(fx, fy + 16)
+                    cr.line_to(fx, wy + wh - 18)
+                    cr.stroke()
+                draw_text(cr, d["day"].upper(), fx + 24, fy + 44, 20, c["bfg"], cairo.FONT_WEIGHT_BOLD)
+                draw_weather_icon(cr, d.get("desc", ""), fx + col_w * 0.44, fy + 74, 0.56, t + idx, 14, c["is_light"])
+                draw_text(cr, f"{d['hi']}°", fx + col_w - 26, fy + 62, 26, c["bfg"], cairo.FONT_WEIGHT_BOLD, "Sans", align="right")
+                draw_text(cr, f"{d['lo']}°", fx + col_w - 26, fy + 96, 22, c["muted"], cairo.FONT_WEIGHT_BOLD, "Sans", align="right")
+
+    def on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        W, H = float(alloc.width), float(alloc.height)
+        t = time.monotonic() - self.t0
+        c = self.theme_colors()
+
+        # Clear RGBA surface (transparent glass over 4K wallpaper, or true #000000 OLED black)
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(*c["win_bg"])
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        # Slide pages horizontally with smooth easing
+        shift = -self.page_pos * W
+        if self.page_pos < 0.99:
+            self.draw_page_runner(cr, shift, W, H, c, t)
+        if self.page_pos > 0.01:
+            self.draw_page_clock_weather(cr, shift + W, W, H, c, t)
+
+        # Fixed bottom-left OMARCHY vector dock hugging the invisible dual cameras
+        self.draw_omarchy_dock(cr, W, H, c)
+        return False
+
+
+def main():
+    os.environ.setdefault("GDK_BACKEND", "wayland")
+    win = OmarchyCoverApp()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
