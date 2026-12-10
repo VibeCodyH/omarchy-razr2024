@@ -8,7 +8,10 @@ STATE_FILE = STATE_DIR / "current-theme"
 TPL_DIR = Path("/opt/omarchy/default/themed")
 
 PREFERRED_ORDER = [
-    # Flagship Omarchy Community Themes (with 4K wallpapers & custom palettes)
+    # Top-starred Omarchy Community Themes
+    "giants", "osaka-jade", "coppernight", "hermarchy", "akane",
+    "liftoff", "retropc", "aamis", "forest-night", "retro-fallout",
+    # Flagship Omarchy Community Themes
     "aetheria", "amberbyte", "abyssal-cartographer", "apollo-after-dark",
     "abstract-black", "apexer", "omatrix", "amstrad-cpc464",
     # Official Omarchy 4.0 built-in themes
