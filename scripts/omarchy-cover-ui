@@ -9,7 +9,7 @@ weather illustrations, smooth Bezier CPU sparkline, 8-core live equalizer, and
 silky 1-finger touch swipe between Page 0 (Runner) and Page 1 (Clock & Weather).
 """
 from collections import deque
-import json, math, os, shutil, struct, subprocess, threading, time, urllib.request
+import json, math, os, shutil, signal, struct, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 import cairo
@@ -458,11 +458,22 @@ class OmarchyCoverApp(Gtk.Window):
         self.start_weather_thread()
         self.poll_stats()
 
+        # SIGUSR1 from omarchy-flipd kicks GTK3's Wayland frame clock awake after DSI-2 re-enable
+        signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(self.wake_redraw))
+
         GLib.timeout_add(1000, self.poll_stats)
         GLib.timeout_add(33, self.on_frame_tick)  # smooth ~30 FPS vector animation & swipe slide
 
+    def wake_redraw(self):
+        self.queue_resize()
+        self.da.queue_draw()
+        return False
+
     def flip_page(self, step=1):
         self.target_page = (self.target_page + step) % 2
+        self.queue_resize()
+        self.da.queue_draw()
+        return False
 
     def on_btn_press(self, _w, ev):
         self.drag_x = ev.x
@@ -530,6 +541,19 @@ class OmarchyCoverApp(Gtk.Window):
                                     cy = val
                                     if sy is None:
                                         sy = val
+                            elif etype == 1 and code == 0x14a:
+                                if val == 1:
+                                    touching = True
+                                    sx = sy = cx = cy = None
+                                elif val == 0 and touching:
+                                    bl = read_sys("/sys/class/leds/lcd-backlight1/brightness", "1")
+                                    awake = bl.isdigit() and int(bl) > 0
+                                    if awake and sx is not None and cx is not None:
+                                        dx = cx - sx
+                                        dy = (cy - sy) if (sy is not None and cy is not None) else 0
+                                        if abs(dx) > 1800 and abs(dx) > abs(dy) * 1.2:
+                                            GLib.idle_add(self.flip_page, 1 if dx < 0 else -1)
+                                    touching = False
                 except Exception:
                     time.sleep(1.0)
         threading.Thread(target=_loop, daemon=True).start()

@@ -91,8 +91,11 @@ def switch_to_cover():
         time.sleep(0.12)
     time.sleep(0.22)
     pq_bypass()
-    swaymsg("workspace 2; move workspace to output DSI-2; workspace 2")
+    swaymsg('workspace 2; move workspace to output DSI-2; workspace 2; input "*gdx_cli*" map_to_output DSI-2; [title="Omarchy-Runner"] focus')
     ensure_cover_runner()
+    # Kick GTK3 Wayland frame clock awake immediately after DSI-2 re-enable
+    subprocess.run(["pkill", "-USR1", "-f", "/usr/local/bin/omarchy-cover-ui"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     set_bl(BL_COVER, 12000, bounce=True)
     log(f"-> CLOSED (live 3.6\" cover Sway) in {time.monotonic()-t0:.2f}s active={output_is_active('DSI-2')}")
 
@@ -107,7 +110,7 @@ def switch_to_inner():
         swaymsg("output DSI-1 enable power on")
         time.sleep(0.12)
     time.sleep(0.25)
-    swaymsg("workspace 1; move workspace to output DSI-1; workspace 1")
+    swaymsg('workspace 1; move workspace to output DSI-1; workspace 1; input "*goodix_ts*" map_to_output DSI-1')
     set_bl(BL_INNER, 12000, bounce=True)
     log(f"-> OPEN (live 6.9\" 120Hz inner Sway) in {time.monotonic()-t0:.2f}s active={output_is_active('DSI-1')}")
 
